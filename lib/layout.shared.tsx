@@ -15,22 +15,17 @@ export function baseOptions(): BaseLayoutProps {
     },
     links: [
       {
-        text: '学习文档',
+        text: '教程总览',
         url: '/docs',
-        active: 'nested-url',
       },
       {
-        text: '必修：MLIR × C++',
+        text: 'MLIR × C++ 基础',
         url: '/docs/foundations/mlir-cpp',
         active: 'nested-url',
       },
       {
         text: '代码实验室',
         url: '/docs/foundations/mlir-cpp/examples',
-      },
-      {
-        text: '文档模板',
-        url: '/docs/templates',
       },
     ],
     githubUrl: `https://github.com/${gitConfig.user}/${gitConfig.repo}`,

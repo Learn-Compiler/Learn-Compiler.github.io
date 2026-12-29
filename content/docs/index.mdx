@@ -1,21 +1,19 @@
 ---
-title: 学习路线与文档总览
-description: Learn-Compiler 开源编译器学习组织的总入口，从最基础的 MLIR × C++ 课程出发，沿着编译流水线系统进阶。
+title: "教程总览与学习路线"
+description: "Learn-Compiler 零基础必修课：从 C++ 基础出发，系统掌握 MLIR 设计思路与渐进式降级。"
 ---
 
-欢迎来到 **Learn-Compiler**！这是一个按编译流水线分层、强调「**代码可验证**」的开源编译器学习知识库。
+欢迎来到 **Learn-Compiler**！本站当前聚焦于最基础、最核心的必修课程：**MLIR × C++ 零基础分层实战教程（L0 ~ L5）**。
 
 <LearningRoadmapDiagram />
 
-## 推荐学习顺序
+## 课程目录
 
-1. **[00 · 基础地基（最基础必修）](/docs/foundations/mlir-cpp)**：先花 1~2 天把 **MLIR × C++（L0 ~ L5）** 和 `labs/00-mlir-cpp/` 里的 16 个零依赖 C++17 实验全部跑通。
-2. **[01 · 编译器前端](/docs/frontend)**：Lexer → Parser → AST → 类型检查。
-3. **[02 · MLIR 进阶](/docs/mlir)**：自定义 Dialect、TableGen/ODS、OpInterface、Bufferization 与 Transform。
-4. **[03 · LLVM IR 与代码生成](/docs/llvm)**：LLVM Pass、SelectionDAG / GlobalISel 与指令选择。
-5. **[04 · 体系结构与后端调优](/docs/backend-arch)**：RISC-V RVV 向量扩展、Cache 局部性与矩阵乘优化。
-6. **[05 · 端到端实战项目](/docs/projects)**：串联全链路的 AI 编译器与后端实验。
-
-## 贡献与记录规范
-
-每次新建学习章节、论文精读或源码追踪笔记时，请直接复制 **[学习写作模板](/docs/templates)** 中的对应模板，确保每一篇都做到**思路清晰、代码可跑、输出真实**。
+- **[课程总览与学习地图](/docs/foundations/mlir-cpp)**：四层能力模型与环境准备
+- **[L0 名词扫盲词典](/docs/foundations/mlir-cpp/00-glossary)**：20 个 C++ 与 MLIR 高频基础名词（先读一遍）
+- **[L1 语言基础](/docs/foundations/mlir-cpp/01-l1-cpp-basics)**：命名空间、类与对象、`const &`、模板、`move`、`unique_ptr`、Lambda、虚函数与报错避坑（必会）
+- **[L2 现代惯用法](/docs/foundations/mlir-cpp/02-l2-modern-idioms)**：CRTP、Traits 空标签类、模板特化、编译期分支（读懂即可）
+- **[L3 LLVM 工具库](/docs/foundations/mlir-cpp/03-l3-llvm-utils)**：`StringRef`、`ArrayRef`、`SmallVector`、`DenseMap`、`LogicalResult` 原理与速查表（高频查表）
+- **[L4 MLIR 设计模式](/docs/foundations/mlir-cpp/04-l4-mlir-patterns)**：五层嵌套 IR、`OpBuilder`、Def-Use/RAUW、唯一化、`classof` 三件套、TableGen 与同层重写（核心重点）
+- **[L5 渐进式降级思路](/docs/foundations/mlir-cpp/05-l5-progressive-lowering)**：Progressive Lowering、Dialect Conversion 引擎模拟与真实源码破译（核心重点）
+- **[代码实验室（17 份完整源码）](/docs/foundations/mlir-cpp/examples)**：16 个零依赖 C++17 示例 + `ops.td`，均可通过 `make -C labs/00-mlir-cpp run` 一键编译运行

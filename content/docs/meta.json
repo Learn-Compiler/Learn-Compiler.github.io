@@ -1,17 +1,7 @@
 {
-  "title": "Learn Compiler",
+  "title": "MLIR × C++ 基础教程",
   "pages": [
     "index",
-    "---基础地基（必修）---",
-    "foundations",
-    "---编译流水线主线---",
-    "frontend",
-    "mlir",
-    "llvm",
-    "backend-arch",
-    "---综合实战---",
-    "projects",
-    "---写作与学习模板---",
-    "templates"
+    "foundations"
   ]
 }

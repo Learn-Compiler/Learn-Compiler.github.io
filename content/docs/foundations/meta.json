@@ -1,7 +1,6 @@
 {
-  "title": "00 · 基础地基",
+  "title": "基础必修",
   "pages": [
-    "index",
     "mlir-cpp"
   ]
 }

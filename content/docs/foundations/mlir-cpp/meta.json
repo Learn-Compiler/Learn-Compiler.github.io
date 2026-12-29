@@ -1,5 +1,7 @@
 {
-  "title": "MLIR × C++ 基础（必修）",
+  "title": "MLIR × C++ 基础教程",
+  "description": "基础必修 · L0 ~ L5 + 17 份源码",
+  "root": true,
   "pages": [
     "index",
     "00-glossary",

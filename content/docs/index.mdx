@@ -1,19 +1,16 @@
 ---
-title: "教程总览与学习路线"
-description: "Learn-Compiler 零基础必修课：从 C++ 基础出发，系统掌握 MLIR 设计思路与渐进式降级。"
+title: "教程系列目录"
+description: "Learn-Compiler 组织所有已发布的系统教程系列，每个系列拥有独立侧边栏与可验证实验。"
 ---
 
-欢迎来到 **Learn-Compiler**！本站当前聚焦于最基础、最核心的必修课程：**MLIR × C++ 零基础分层实战教程（L0 ~ L5）**。
+欢迎来到 **Learn-Compiler** 文档中心！这里按**独立系列**组织所有系统教程，每个系列都拥有自己独立的侧边栏与配套代码实验。
+
+## 已发布系列
+
+- **[系列 01 · MLIR × C++ 零基础分层实战教程](/docs/foundations/mlir-cpp)**（基础必修）
+  - L0 名词扫盲 → L1 语言基础 → L2 现代惯用法 → L3 LLVM 工具库 → L4 MLIR 设计模式 → L5 渐进式降级
+  - 配套 [17 份源码实验室](/docs/foundations/mlir-cpp/examples)（16 个零依赖 C++17 示例 + `ops.td`，CI 自动验证）
 
 <LearningRoadmapDiagram />
 
-## 课程目录
-
-- **[课程总览与学习地图](/docs/foundations/mlir-cpp)**：四层能力模型与环境准备
-- **[L0 名词扫盲词典](/docs/foundations/mlir-cpp/00-glossary)**：20 个 C++ 与 MLIR 高频基础名词（先读一遍）
-- **[L1 语言基础](/docs/foundations/mlir-cpp/01-l1-cpp-basics)**：命名空间、类与对象、`const &`、模板、`move`、`unique_ptr`、Lambda、虚函数与报错避坑（必会）
-- **[L2 现代惯用法](/docs/foundations/mlir-cpp/02-l2-modern-idioms)**：CRTP、Traits 空标签类、模板特化、编译期分支（读懂即可）
-- **[L3 LLVM 工具库](/docs/foundations/mlir-cpp/03-l3-llvm-utils)**：`StringRef`、`ArrayRef`、`SmallVector`、`DenseMap`、`LogicalResult` 原理与速查表（高频查表）
-- **[L4 MLIR 设计模式](/docs/foundations/mlir-cpp/04-l4-mlir-patterns)**：五层嵌套 IR、`OpBuilder`、Def-Use/RAUW、唯一化、`classof` 三件套、TableGen 与同层重写（核心重点）
-- **[L5 渐进式降级思路](/docs/foundations/mlir-cpp/05-l5-progressive-lowering)**：Progressive Lowering、Dialect Conversion 引擎模拟与真实源码破译（核心重点）
-- **[代码实验室（17 份完整源码）](/docs/foundations/mlir-cpp/examples)**：16 个零依赖 C++17 示例 + `ops.td`，均可通过 `make -C labs/00-mlir-cpp run` 一键编译运行
+> 想看学习方法论、组织动态与发布记录？请前往 **[组织博客](/blog)**。

@@ -1,0 +1,25 @@
+---
+title: "基础系列上线：MLIR × C++ 零基础分层实战教程（L0 ~ L5）"
+description: "从 20 个入门名词和 8 个必会 C++ 语法出发，一路打通 MLIR 嵌套 IR 设计模式与渐进式降级（Progressive Lowering）。"
+---
+
+作为 **Learn-Compiler** 组织发布的第一个系列教程，**《MLIR × C++ 零基础分层实战教程》**现已正式上线！
+
+## 本系列解决什么问题？
+
+很多初学者一打开 MLIR 上游源码，就会被 `mlir::Op<AddOp, OpTrait::NOperands<2>::Impl>`、`llvm::dyn_cast`、`OwningOpRef`、`ConversionTarget`、`OpAdaptor` 吓退。
+
+本系列按**投入优先级**拆成 6 层（L0 ~ L5）：
+
+1. **L0 名词扫盲**：先用大白话搞懂 20 个基础黑话；
+2. **L1 语言基础（必会）**：8 个独立可运行 `.cpp` 示例 + 4 大常见报错避坑；
+3. **L2 现代惯用法（读懂即可）**：模板特化、`if constexpr`、CRTP 与 Traits 零开销验证；
+4. **L3 LLVM 工具库（高频查表）**：纯 C++ 模拟 `StringRef` / `ArrayRef` / `SmallVector` / `LogicalResult`；
+5. **L4 MLIR 设计模式（核心重点）**：五层嵌套 IR、`OpBuilder`、Def-Use/RAUW、唯一化、`classof` 三件套与 TableGen；
+6. **L5 渐进式降级思路（核心重点）**：纯 C++ 迷你 Dialect Conversion 引擎模拟 + 真实上游源码逐行破译。
+
+## 立即开始
+
+- [课程总览与学习地图](/docs/foundations/mlir-cpp)
+- [从 L0 名词扫盲开始](/docs/foundations/mlir-cpp/00-glossary)
+- [打开 17 份代码实验室](/docs/foundations/mlir-cpp/examples)

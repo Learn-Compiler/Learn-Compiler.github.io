@@ -1,7 +1,4 @@
 {
-  "title": "MLIR × C++ 基础教程",
-  "pages": [
-    "index",
-    "foundations"
-  ]
+  "title": "教程系列",
+  "pages": ["index", "foundations", "..."]
 }

@@ -8,6 +8,7 @@ import {
   NestedIrDiagram,
   ValueHierarchyDiagram,
 } from './diagrams';
+import { SeriesCatalog } from './series-catalog';
 
 export function getMDXComponents(components?: MDXComponents) {
   return {
@@ -20,6 +21,7 @@ export function getMDXComponents(components?: MDXComponents) {
     LoweringPipelineDiagram,
     NestedIrDiagram,
     ValueHierarchyDiagram,
+    SeriesCatalog,
     ...components,
   } satisfies MDXComponents;
 }

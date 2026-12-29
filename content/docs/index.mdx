@@ -1,16 +1,25 @@
 ---
 title: "教程系列目录"
-description: "Learn-Compiler 组织所有已发布的系统教程系列，每个系列拥有独立侧边栏与可验证实验。"
+description: "Learn-Compiler 自动发现的所有已发布教程系列。新增文件夹并设置 root: true 即可自动上架。"
 ---
 
-欢迎来到 **Learn-Compiler** 文档中心！这里按**独立系列**组织所有系统教程，每个系列都拥有自己独立的侧边栏与配套代码实验。
+欢迎来到 **Learn-Compiler** 文档中心！下面列表由 `content/docs/` 下所有标记 `"root": true` 的系列目录**自动生成**，每个系列拥有独立的侧边栏与导航。
 
-## 已发布系列
+<SeriesCatalog />
 
-- **[系列 01 · MLIR × C++ 零基础分层实战教程](/docs/foundations/mlir-cpp)**（基础必修）
-  - L0 名词扫盲 → L1 语言基础 → L2 现代惯用法 → L3 LLVM 工具库 → L4 MLIR 设计模式 → L5 渐进式降级
-  - 配套 [17 份源码实验室](/docs/foundations/mlir-cpp/examples)（16 个零依赖 C++17 示例 + `ops.td`，CI 自动验证）
+## 如何新增一个全新的教程系列？
 
-<LearningRoadmapDiagram />
+只需要 **2 步**，**不需要改任何 TSX 代码**：
 
-> 想看学习方法论、组织动态与发布记录？请前往 **[组织博客](/blog)**。
+1. 在 `content/docs/` 下新建你的系列目录（例如 `content/docs/llvm-codegen/`），放入 `.mdx` 章节；
+2. 在该目录新建 `meta.json`：
+
+```json
+{
+  "title": "LLVM 后端代码生成",
+  "description": "从 IR 到 SelectionDAG 指令选择",
+  "root": true
+}
+```
+
+下一次构建或预览时，首页卡片、指标计数、`/docs` 目录和侧边栏系列切换器都会**自动更新**。

@@ -1,0 +1,150 @@
+/* Ported from fuma-nama/fumadocs apps/docs/app/[lang]/(landing)/landing.css */
+/* Dieter Rams / industrial-poster matte paper palette with Learn-Compiler orange accent */
+
+:root:has(> body > .lc-landing),
+:root:has(> body > .lc-landing) body {
+  --paper: #cfcdc6;
+  --ink: #191917;
+  --ink-muted: #4f4e4a;
+  --ink-rule: var(--ink);
+  --orange: #e0531f;
+  --orange-ink: color-mix(in srgb, var(--orange) 72%, black);
+  --on-orange: #191917;
+
+  --body: #f1f0ec;
+  --cap: #f4f3ef;
+  --seat: #e2e0da;
+  --glass: #0c0c0d;
+  --graphite: #262627;
+  --rim: rgb(255 255 255 / 0.85);
+  --gap: #3f3d39;
+
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .1 0 0 0 0 .1 0 0 0 0 .09 0 0 0 .14 -.02'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+  --shadow-card:
+    0 0 0 0.5px rgb(25 25 23 / 0.1), 1px 2px 2px rgb(25 25 23 / 0.1),
+    6px 12px 24px rgb(25 25 23 / 0.14);
+  --shadow-machine:
+    0 0 0 1px rgb(25 25 23 / 0.18), 4px 6px 0 rgb(25 25 23 / 0.08),
+    14px 20px 36px rgb(25 25 23 / 0.28);
+
+  --gutter: clamp(16px, 5vw, 96px);
+  --max: 1440px;
+  --col-gap: clamp(24px, 4vw, 80px);
+  --section: clamp(64px, 7vw, 120px);
+  --rule: 1.5px;
+
+  --color-fd-background: var(--paper);
+  --color-fd-foreground: var(--ink);
+  --color-fd-card: #d8d6cf;
+  --color-fd-card-foreground: var(--ink);
+  --color-fd-popover: #e4e2dc;
+  --color-fd-popover-foreground: var(--ink);
+  --color-fd-muted: #c5c3bc;
+  --color-fd-muted-foreground: var(--ink-muted);
+  --color-fd-secondary: #d8d6cf;
+  --color-fd-secondary-foreground: var(--ink);
+  --color-fd-accent: rgb(25 25 23 / 0.07);
+  --color-fd-accent-foreground: var(--ink);
+  --color-fd-border: rgb(25 25 23 / 0.18);
+  --color-fd-primary: var(--orange);
+  --color-fd-primary-foreground: var(--on-orange);
+  --color-fd-ring: var(--orange);
+}
+
+:root.dark:has(> body > .lc-landing),
+:root.dark:has(> body > .lc-landing) body {
+  --paper: #161615;
+  --ink: #e8e6e0;
+  --ink-muted: #9b9992;
+  --ink-rule: color-mix(in srgb, var(--ink) 55%, var(--paper));
+  --orange: #ff6b35;
+  --orange-ink: var(--orange);
+  --on-orange: #161615;
+
+  --body: #252523;
+  --cap: #2f2f2c;
+  --seat: #1b1b19;
+  --glass: #09090a;
+  --graphite: #d9d7d0;
+  --rim: rgb(255 255 255 / 0.12);
+  --gap: #0c0c0b;
+
+  --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='g'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='.9' numOctaves='2' stitchTiles='stitch'/%3E%3CfeColorMatrix values='0 0 0 0 .95 0 0 0 0 .95 0 0 0 0 .92 0 0 0 .1 -.02'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23g)'/%3E%3C/svg%3E");
+  --shadow-card:
+    0 0 0 0.5px rgb(0 0 0 / 0.55), 1px 2px 2px rgb(0 0 0 / 0.35),
+    6px 12px 24px rgb(0 0 0 / 0.4);
+  --shadow-machine:
+    0 0 0 1px rgb(255 255 255 / 0.1), 4px 6px 0 rgb(0 0 0 / 0.35),
+    16px 24px 44px rgb(0 0 0 / 0.6);
+
+  --color-fd-card: #1e1e1d;
+  --color-fd-popover: #222221;
+  --color-fd-muted: #262625;
+  --color-fd-secondary: #1e1e1d;
+  --color-fd-accent: rgb(232 230 224 / 0.08);
+  --color-fd-border: rgb(232 230 224 / 0.16);
+}
+
+body:has(> .lc-landing),
+.lc-landing {
+  background-color: var(--paper);
+  color: var(--ink);
+  background-image: var(--grain);
+}
+
+.lc-frame {
+  margin-inline: auto;
+  width: 100%;
+  max-width: var(--max);
+  padding-inline: var(--gutter);
+}
+
+.lc-machine {
+  background: var(--body);
+  border-radius: 18px;
+  box-shadow: var(--shadow-machine);
+  border: 1px solid var(--rim);
+}
+
+.lc-keycap {
+  background: var(--cap);
+  color: var(--ink);
+  box-shadow:
+    inset 0 1px 0 var(--rim),
+    0 2px 0 rgb(0 0 0 / 0.18),
+    0 3px 6px rgb(0 0 0 / 0.12);
+  transition: transform 0.08s ease, box-shadow 0.08s ease, background-color 0.12s ease;
+}
+
+.lc-keycap:active,
+.lc-keycap[data-active='true'] {
+  transform: translateY(1px);
+  box-shadow:
+    inset 0 1px 0 rgb(0 0 0 / 0.12),
+    0 1px 0 rgb(0 0 0 / 0.2);
+}
+
+.lc-rule-top {
+  border-top: var(--rule) solid var(--ink-rule);
+}
+
+.lc-readout {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.72rem;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.lc-serif {
+  font-family: 'Noto Serif Display', 'Songti SC', 'STSong', Georgia, serif;
+}
+
+.lc-wordmark {
+  font-size: clamp(3.4rem, 11.2vw, 8.8rem);
+  line-height: 0.84;
+  font-weight: 800;
+  letter-spacing: -0.055em;
+  color: var(--orange);
+  user-select: none;
+  white-space: nowrap;
+}

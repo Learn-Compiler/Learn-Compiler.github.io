@@ -1,0 +1,13 @@
+{
+  "title": "MLIR × C++ 基础（必修）",
+  "pages": [
+    "index",
+    "00-glossary",
+    "01-l1-cpp-basics",
+    "02-l2-modern-idioms",
+    "03-l3-llvm-utils",
+    "04-l4-mlir-patterns",
+    "05-l5-progressive-lowering",
+    "examples"
+  ]
+}

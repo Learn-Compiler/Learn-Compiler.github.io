@@ -1,0 +1,21 @@
+---
+title: 学习路线与文档总览
+description: Learn-Compiler 开源编译器学习组织的总入口，从最基础的 MLIR × C++ 课程出发，沿着编译流水线系统进阶。
+---
+
+欢迎来到 **Learn-Compiler**！这是一个按编译流水线分层、强调「**代码可验证**」的开源编译器学习知识库。
+
+<LearningRoadmapDiagram />
+
+## 推荐学习顺序
+
+1. **[00 · 基础地基（最基础必修）](/docs/foundations/mlir-cpp)**：先花 1~2 天把 **MLIR × C++（L0 ~ L5）** 和 `labs/00-mlir-cpp/` 里的 16 个零依赖 C++17 实验全部跑通。
+2. **[01 · 编译器前端](/docs/frontend)**：Lexer → Parser → AST → 类型检查。
+3. **[02 · MLIR 进阶](/docs/mlir)**：自定义 Dialect、TableGen/ODS、OpInterface、Bufferization 与 Transform。
+4. **[03 · LLVM IR 与代码生成](/docs/llvm)**：LLVM Pass、SelectionDAG / GlobalISel 与指令选择。
+5. **[04 · 体系结构与后端调优](/docs/backend-arch)**：RISC-V RVV 向量扩展、Cache 局部性与矩阵乘优化。
+6. **[05 · 端到端实战项目](/docs/projects)**：串联全链路的 AI 编译器与后端实验。
+
+## 贡献与记录规范
+
+每次新建学习章节、论文精读或源码追踪笔记时，请直接复制 **[学习写作模板](/docs/templates)** 中的对应模板，确保每一篇都做到**思路清晰、代码可跑、输出真实**。

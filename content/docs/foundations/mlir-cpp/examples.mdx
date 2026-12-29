@@ -1,0 +1,2226 @@
+---
+title: "代码实验室（17 份完整源码）"
+description: "MLIR × C++ 基础课程配套的 16 个零依赖 C++17 示例与 1 个 TableGen (ODS) 示例。"
+---
+
+所有源码位于仓库 `labs/00-mlir-cpp/` 目录，均由 GitHub Actions 自动执行 `make -C labs/00-mlir-cpp run` 验证零警告编译通过。
+
+```bash title="一键运行全部 16 个示例"
+cd labs/00-mlir-cpp
+make run      # 编译并依次运行全部 16 个程序
+make L1       # 只运行 L1（支持 L1 / L2 / L3 / L4 / L5）
+make clean    # 清理编译产物
+```
+
+## L1_01_namespace.cpp [#l1-01-namespace]
+
+**层级**：`L1` · L1_01_namespace.cpp —— L1 语言基础：命名空间（namespace）与 :: 作用域解析符
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_01_namespace.cpp -o L1_01_namespace && ./L1_01_namespace
+```
+
+```cpp title="labs/00-mlir-cpp/L1_01_namespace.cpp"
+// L1_01_namespace.cpp —— L1 语言基础：命名空间（namespace）与 :: 作用域解析符
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_01_namespace.cpp -o L1_01_namespace && ./L1_01_namespace
+
+#include <iostream>
+#include <string>
+
+// 场景：在真实 MLIR 里，不同方言（Dialect）都可能有同名的操作，比如 AddOp。
+// 命名空间相当于给每个模块加上“姓氏”，彻底避免名字冲突。
+
+namespace arith {
+struct AddOp {
+  std::string desc() const { return "arith::AddOp (标量整数/浮点加法)"; }
+};
+}  // namespace arith
+
+namespace tensor {
+struct AddOp {
+  std::string desc() const { return "tensor::AddOp (张量逐元素加法)"; }
+};
+}  // namespace tensor
+
+// 命名空间还可以嵌套（MLIR 中常见 mlir::arith::AddIOp）
+namespace mlir {
+namespace detail {
+int version() { return 17; }
+}  // namespace detail
+}  // namespace mlir
+
+int main() {
+  // 1. 完整限定名（推荐在头文件中使用，清晰且绝不冲突）
+  arith::AddOp a;
+  tensor::AddOp t;
+
+  std::cout << "1. 完整限定名访问:\n";
+  std::cout << "   " << a.desc() << "\n";
+  std::cout << "   " << t.desc() << "\n";
+
+  // 2. 嵌套命名空间访问
+  std::cout << "2. 嵌套命名空间:\n";
+  std::cout << "   mlir::detail::version() = " << mlir::detail::version() << "\n";
+
+  // 3. using 声明：只引入某一个具体名字（比 using namespace 更安全）
+  {
+    using arith::AddOp;
+    AddOp localAdd;
+    std::cout << "3. 局部 using 声明:\n";
+    std::cout << "   " << localAdd.desc() << "\n";
+  }
+
+  return 0;
+}
+```
+
+## L1_02_class_and_object.cpp [#l1-02-class-and-object]
+
+**层级**：`L1` · L1_02_class_and_object.cpp —— L1 语言基础：类与对象、构造/析构、初始化列表、static 与访问控制
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_02_class_and_object.cpp -o L1_02_class_and_object && ./L1_02_class_and_object
+```
+
+```cpp title="labs/00-mlir-cpp/L1_02_class_and_object.cpp"
+// L1_02_class_and_object.cpp —— L1 语言基础：类与对象、构造/析构、初始化列表、static 与访问控制
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_02_class_and_object.cpp -o L1_02_class_and_object && ./L1_02_class_and_object
+
+#include <iostream>
+#include <string>
+
+// 1. struct：默认成员全部 public（公开），常用于简单的数据包
+struct ValueInfo {
+  unsigned id;
+  std::string typeName;
+};
+
+// 2. class：默认成员全部 private（私有），用来封装数据和保护内部状态
+class MiniOp {
+ private:
+  // 成员变量（习惯在末尾加下划线 _ 区分局部变量）
+  std::string name_;
+  int numOperands_;
+
+  // static 静态成员：属于整个“类”，所有对象共享同一份计数器
+  static int aliveCount_;
+
+ public:
+  // 构造函数：对象诞生时自动调用
+  // 冒号后面是“成员初始化列表”：直接用初值构造每个成员，比在 {} 里赋值更高效
+  MiniOp(std::string name, int numOperands)
+      : name_(std::move(name)), numOperands_(numOperands) {
+    ++aliveCount_;
+    std::cout << "  [构造] 创建操作 " << name_
+              << "（当前存活对象数 = " << aliveCount_ << "）\n";
+  }
+
+  // 析构函数：对象离开作用域 {} 被销毁时自动调用，名字固定是 ~类名
+  ~MiniOp() {
+    --aliveCount_;
+    std::cout << "  [析构] 销毁操作 " << name_
+              << "（当前存活对象数 = " << aliveCount_ << "）\n";
+  }
+
+  // 成员函数末尾的 const 表示“只读承诺”：这个函数绝不会修改对象内部数据
+  const std::string &getName() const { return name_; }
+  int getNumOperands() const { return numOperands_; }
+
+  // 静态成员函数：不依赖具体对象，可以直接 MiniOp::getAliveCount() 调用
+  static int getAliveCount() { return aliveCount_; }
+};
+
+// 静态成员变量必须在类外部定义一次
+int MiniOp::aliveCount_ = 0;
+
+int main() {
+  // 使用 struct
+  ValueInfo v{0, "i32"};
+  std::cout << "struct ValueInfo: %" << v.id << " : " << v.typeName << "\n\n";
+
+  std::cout << "进入作用域前，存活对象数 = " << MiniOp::getAliveCount() << "\n";
+  {
+    // 在栈上创建两个对象（object）
+    MiniOp op1("arith.addi", 2);
+    MiniOp op2("arith.constant", 0);
+
+    std::cout << "  读取 op1: name=" << op1.getName()
+              << ", operands=" << op1.getNumOperands() << "\n";
+    std::cout << "  读取 op2: name=" << op2.getName()
+              << ", operands=" << op2.getNumOperands() << "\n";
+    // 即将离开大括号：C++ 保证按“先构造、后析构”的逆序自动销毁 op2，再销毁 op1
+  }
+  std::cout << "离开作用域后，存活对象数 = " << MiniOp::getAliveCount() << "\n";
+
+  return 0;
+}
+```
+
+## L1_03_const_ref_and_pointer.cpp [#l1-03-const-ref-and-pointer]
+
+**层级**：`L1` · L1_03_const_ref_and_pointer.cpp —— L1 语言基础：值传递 vs 指针(*) vs 引用(&) vs 零拷贝借用(const &)
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_03_const_ref_and_pointer.cpp -o L1_03_const_ref_and_pointer && ./L1_03_const_ref_and_pointer
+```
+
+```cpp title="labs/00-mlir-cpp/L1_03_const_ref_and_pointer.cpp"
+// L1_03_const_ref_and_pointer.cpp —— L1 语言基础：值传递 vs 指针(*) vs 引用(&) vs 零拷贝借用(const &)
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_03_const_ref_and_pointer.cpp -o L1_03_const_ref_and_pointer && ./L1_03_const_ref_and_pointer
+
+#include <iostream>
+#include <string>
+
+// 一个“能记录自己被拷贝了几次”的小结构体
+struct BigIRNode {
+  std::string name;
+  static int copyCount;
+
+  explicit BigIRNode(std::string n) : name(std::move(n)) {}
+
+  // 拷贝构造函数：每复印一次，copyCount 加 1
+  BigIRNode(const BigIRNode &other) : name(other.name) {
+    ++copyCount;
+    std::cout << "    [警告] 触发了一次拷贝！node=" << name << "\n";
+  }
+};
+int BigIRNode::copyCount = 0;
+
+// 方式 1：按值传递（Pass by Value）—— 会把整个对象完整复印一份
+void readByValue(BigIRNode node) {
+  std::cout << "  readByValue    看到: " << node.name
+            << " (副本地址=" << &node << ")\n";
+}
+
+// 方式 2：按常量引用传递（const &）—— MLIR 最常用的“零拷贝只读借用”！
+void readByConstRef(const BigIRNode &node) {
+  std::cout << "  readByConstRef 看到: " << node.name
+            << " (原件地址=" << &node << ")\n";
+  // node.name = "hack";  // <-- 取消注释会编译报错：const 禁止修改！
+}
+
+// 方式 3：按非常量引用传递（&）—— 不拷贝，且允许直接修改原件
+void renameByRef(BigIRNode &node, const std::string &newName) {
+  node.name = newName;
+}
+
+// 方式 4：按指针传递（*）—— 不拷贝，且允许传 nullptr（表示“可能没有这个对象”）
+void inspectByPointer(const BigIRNode *ptr) {
+  if (ptr == nullptr) {
+    std::cout << "  inspectByPointer: 收到空指针 (nullptr)，安全跳过\n";
+    return;
+  }
+  // 指针访问成员用箭头 ->，对象和引用访问成员用点 .
+  std::cout << "  inspectByPointer 看到: " << ptr->name
+            << " (地址=" << ptr << ")\n";
+}
+
+int main() {
+  BigIRNode op("arith.muli");
+  std::cout << "原对象 op 的内存地址 = " << &op << "\n\n";
+
+  std::cout << "== 1. 按值传递（会复印）==\n";
+  readByValue(op);
+  std::cout << "  当前累计拷贝次数 = " << BigIRNode::copyCount << "\n\n";
+
+  std::cout << "== 2. const & 零拷贝只读借用（地址相同，0 拷贝）==\n";
+  readByConstRef(op);
+  std::cout << "  当前累计拷贝次数 = " << BigIRNode::copyCount << "\n\n";
+
+  std::cout << "== 3. 非 const 引用修改原件 ==\n";
+  renameByRef(op, "arith.addi");
+  std::cout << "  修改后 op.name = " << op.name << "\n\n";
+
+  std::cout << "== 4. 指针传递（可以指向对象，也可以为空 nullptr）==\n";
+  inspectByPointer(&op);      // &op 表示“取 op 的内存地址”
+  inspectByPointer(nullptr);  // 表示“没有对象”
+
+  return 0;
+}
+```
+
+## L1_04_templates.cpp [#l1-04-templates]
+
+**层级**：`L1` · L1_04_templates.cpp —— L1 语言基础：模板入门（函数模板与类模板）
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_04_templates.cpp -o L1_04_templates && ./L1_04_templates
+```
+
+```cpp title="labs/00-mlir-cpp/L1_04_templates.cpp"
+// L1_04_templates.cpp —— L1 语言基础：模板入门（函数模板与类模板）
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_04_templates.cpp -o L1_04_templates && ./L1_04_templates
+
+#include <iostream>
+#include <string>
+#include <vector>
+
+// 1. 函数模板：把“数据类型”变成参数 T
+//    编译器会在编译期根据你传入的实参，自动把 T 替换成 int / double / std::string
+template <typename T>
+T maxValue(const T &a, const T &b) {
+  return (a > b) ? a : b;
+}
+
+// 2. 类模板：给容器/包装器做“通用模具”
+//    真实 MLIR 里的 ArrayRef<T>、SmallVector<T, N>、FailureOr<T> 都是类模板！
+template <typename T>
+class Box {
+ private:
+  T item_;
+
+ public:
+  explicit Box(T item) : item_(std::move(item)) {}
+  const T &get() const { return item_; }
+};
+
+// 3. 带“非类型模板参数”（例如整数 N）的类模板
+//    这就是 llvm::SmallVector<int, 4> 里那个 4 的由来！
+template <typename T, std::size_t N>
+class FixedBuffer {
+ private:
+  T data_[N];  // 编译期就确定大小，直接分配在栈上，零堆内存开销
+  std::size_t count_ = 0;
+
+ public:
+  bool push(const T &val) {
+    if (count_ >= N) return false;
+    data_[count_++] = val;
+    return true;
+  }
+
+  std::size_t size() const { return count_; }
+  std::size_t capacity() const { return N; }
+  const T &at(std::size_t idx) const { return data_[idx]; }
+};
+
+int main() {
+  std::cout << "== 1. 函数模板（编译器自动推导 T）==\n";
+  std::cout << "  maxValue(3, 7)             = " << maxValue(3, 7) << "\n";
+  std::cout << "  maxValue(2.5, 1.8)         = " << maxValue(2.5, 1.8) << "\n";
+  std::cout << "  maxValue(\"addi\", \"muli\")   = "
+            << maxValue(std::string("addi"), std::string("muli")) << "\n\n";
+
+  std::cout << "== 2. 类模板（手动用尖括号 <...> 指定 T）==\n";
+  Box<int> intBox(42);
+  Box<std::string> strBox("mlir::Operation");
+  std::cout << "  intBox = " << intBox.get() << "\n";
+  std::cout << "  strBox = " << strBox.get() << "\n\n";
+
+  std::cout << "== 3. 带整数容量 N 的类模板（类似 SmallVector<T, N>）==\n";
+  FixedBuffer<int, 4> buf;
+  buf.push(10);
+  buf.push(20);
+  buf.push(30);
+  std::cout << "  size=" << buf.size() << ", capacity=" << buf.capacity()
+            << ", elements=[";
+  for (std::size_t i = 0; i < buf.size(); ++i) {
+    if (i > 0) std::cout << ", ";
+    std::cout << buf.at(i);
+  }
+  std::cout << "]\n";
+
+  return 0;
+}
+```
+
+## L1_05_move_semantics.cpp [#l1-05-move-semantics]
+
+**层级**：`L1` · L1_05_move_semantics.cpp —— L1 语言基础：移动语义（std::move、拷贝构造 vs 移动构造）
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_05_move_semantics.cpp -o L1_05_move_semantics && ./L1_05_move_semantics
+```
+
+```cpp title="labs/00-mlir-cpp/L1_05_move_semantics.cpp"
+// L1_05_move_semantics.cpp —— L1 语言基础：移动语义（std::move、拷贝构造 vs 移动构造）
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_05_move_semantics.cpp -o L1_05_move_semantics && ./L1_05_move_semantics
+
+#include <iostream>
+#include <string>
+#include <utility>  // std::move
+#include <vector>
+
+class OpPayload {
+ public:
+  std::string name;
+  std::vector<int> operands;
+
+  static int copyCount;
+  static int moveCount;
+
+  OpPayload(std::string n, std::vector<int> ops)
+      : name(std::move(n)), operands(std::move(ops)) {}
+
+  // 拷贝构造（参数是 const &）：老老实实把字符串和数组全部重新分配并复制一遍
+  OpPayload(const OpPayload &other)
+      : name(other.name), operands(other.operands) {
+    ++copyCount;
+    std::cout << "  [拷贝构造] 复印了一份 \"" << name << "\"\n";
+  }
+
+  // 移动构造（参数是 &&，右值引用）：直接把对方的内部指针“过户”过来，几乎零开销！
+  OpPayload(OpPayload &&other) noexcept
+      : name(std::move(other.name)), operands(std::move(other.operands)) {
+    ++moveCount;
+    std::cout << "  [移动构造] 直接搬走了 \"" << name << "\" 的内部资源\n";
+  }
+};
+
+int OpPayload::copyCount = 0;
+int OpPayload::moveCount = 0;
+
+int main() {
+  OpPayload original("linalg.matmul", {0, 1, 2});
+
+  std::cout << "== 1. 拷贝：original 保持完好，但多花了一份内存 ==\n";
+  OpPayload copied = original;  // 触发拷贝构造
+  std::cout << "  拷贝后 original.name = \"" << original.name
+            << "\", operands.size() = " << original.operands.size() << "\n";
+  std::cout << "  拷贝后 copied.name   = \"" << copied.name
+            << "\", operands.size() = " << copied.operands.size() << "\n\n";
+
+  std::cout << "== 2. 移动：用 std::move 声明“original 我不要了，请直接搬走” ==\n";
+  // 注意：std::move 本身不搬数据，它只是把左值 original 标记成“可以被搬走的右值”
+  OpPayload moved = std::move(original);  // 触发移动构造
+  std::cout << "  移动后 original.name = \"" << original.name
+            << "\", operands.size() = " << original.operands.size()
+            << "  (已被掏空)\n";
+  std::cout << "  移动后 moved.name    = \"" << moved.name
+            << "\", operands.size() = " << moved.operands.size() << "\n\n";
+
+  std::cout << "统计：拷贝次数 = " << OpPayload::copyCount
+            << "，移动次数 = " << OpPayload::moveCount << "\n";
+  return 0;
+}
+```
+
+## L1_06_unique_ptr_raii.cpp [#l1-06-unique-ptr-raii]
+
+**层级**：`L1` · L1_06_unique_ptr_raii.cpp —— L1 语言基础：std::unique_ptr 与 RAII 生命周期管理
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_06_unique_ptr_raii.cpp -o L1_06_unique_ptr_raii && ./L1_06_unique_ptr_raii
+```
+
+```cpp title="labs/00-mlir-cpp/L1_06_unique_ptr_raii.cpp"
+// L1_06_unique_ptr_raii.cpp —— L1 语言基础：std::unique_ptr 与 RAII 生命周期管理
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_06_unique_ptr_raii.cpp -o L1_06_unique_ptr_raii && ./L1_06_unique_ptr_raii
+
+#include <iostream>
+#include <memory>   // std::unique_ptr, std::make_unique
+#include <string>
+#include <utility>  // std::move
+
+struct IRBlock {
+  std::string label;
+
+  explicit IRBlock(std::string l) : label(std::move(l)) {
+    std::cout << "  [堆上分配] 创建基本块 " << label << "\n";
+  }
+
+  ~IRBlock() {
+    std::cout << "  [自动释放] 销毁基本块 " << label << "（无需手写 delete）\n";
+  }
+};
+
+// 只想借用查看，不需要所有权 -> 传 const & 或普通指针 *
+void printBlock(const IRBlock &blk) {
+  std::cout << "  借用查看: ^" << blk.label << "\n";
+}
+
+// 要接管所有权 -> 参数直接收 std::unique_ptr<IRBlock>
+void takeOwnership(std::unique_ptr<IRBlock> owner) {
+  std::cout << "  takeOwnership 接管了 ^" << owner->label << "\n";
+  // 函数结束时，owner 离开作用域，自动销毁 ^entry！
+}
+
+int main() {
+  std::cout << "== 1. std::make_unique 创建独占智能指针 ==\n";
+  {
+    std::unique_ptr<IRBlock> blk = std::make_unique<IRBlock>("bb0");
+    printBlock(*blk);  // *blk 解引用，以 const & 零拷贝借给函数用
+    // 离开大括号时，blk 自动释放堆上的 IRBlock("bb0")
+  }
+  std::cout << "  已离开第 1 个作用域，bb0 已被自动清理\n\n";
+
+  std::cout << "== 2. 所有权禁止拷贝，只能用 std::move 移交 ==\n";
+  {
+    auto entry = std::make_unique<IRBlock>("entry");
+    // auto copy = entry;  // <-- 取消注释会编译报错：unique_ptr 禁止拷贝！
+
+    std::cout << "  移交前 entry 是否为空: "
+              << (entry == nullptr ? "是" : "否") << "\n";
+    takeOwnership(std::move(entry));  // 显式交出所有权
+    std::cout << "  移交后 entry 是否为空: "
+              << (entry == nullptr ? "是" : "否") << "\n";
+  }
+
+  return 0;
+}
+```
+
+## L1_07_minimal_ir.cpp [#l1-07-minimal-ir]
+
+**层级**：`L1` · L1_07_minimal_ir.cpp —— L1.7 综合实战：只用最基础的 C++ 搭出一个最小 SSA IR
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_07_minimal_ir.cpp -o L1_07_minimal_ir && ./L1_07_minimal_ir
+```
+
+```cpp title="labs/00-mlir-cpp/L1_07_minimal_ir.cpp"
+// L1_07_minimal_ir.cpp —— L1.7 综合实战：只用最基础的 C++ 搭出一个最小 SSA IR
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_07_minimal_ir.cpp -o L1_07_minimal_ir && ./L1_07_minimal_ir
+
+#include <iostream>
+#include <string>
+#include <utility>  // std::move
+#include <vector>
+
+// 1. 命名空间（namespace）：相当于给代码加“姓氏”，MLIR 上游所有东西都在 mlir:: 下
+namespace toy {
+
+// 2. 值（Value）：SSA 世界里每个值都有唯一编号和类型，例如 %0 : i32
+struct Value {
+  unsigned id;
+  std::string type;
+
+  // 静态成员：整个程序共享一份，用来统计 Value 一共被拷贝了多少次
+  static int copy_count;
+
+  // 普通构造函数（使用“成员初始化列表”，比在函数体里赋值更高效）
+  Value(unsigned id, std::string type) : id(id), type(std::move(type)) {}
+
+  // 拷贝构造函数：每当发生“复印一份 Value”时，自动执行这里
+  Value(const Value &other) : id(other.id), type(other.type) {
+    ++copy_count;
+  }
+
+  // 移动构造函数：直接“搬走”资源，不增加拷贝次数
+  Value(Value &&other) noexcept : id(other.id), type(std::move(other.type)) {}
+};
+
+// 静态成员变量需要在类外定义并初始化
+int Value::copy_count = 0;
+
+// 3. 操作（Operation）：由“名字 + 操作数列表 + 结果列表”组成
+struct Operation {
+  std::string name;
+  std::vector<Value> operands;  // 值语义：直接把 Value 存进来
+  std::vector<Value> results;
+
+  Operation(std::string name, std::vector<Value> ops, std::vector<Value> res)
+      : name(std::move(name)),
+        operands(std::move(ops)),
+        results(std::move(res)) {}
+};
+
+// 4. 基本块（Block）：按顺序排列的一串操作
+struct Block {
+  std::vector<Operation> ops;
+
+  // 把操作“移动”进 vector，避免额外拷贝整个 Operation
+  void push(Operation op) { ops.push_back(std::move(op)); }
+};
+
+// 打印函数：注意参数是 const &（常量引用），只读不拷贝！
+void printDemoFunction(const std::vector<Value> &args, const Block &block) {
+  std::cout << "func.func @demo(";
+  for (std::size_t i = 0; i < args.size(); ++i) {
+    if (i > 0) std::cout << ", ";
+    std::cout << "%" << args[i].id << ": " << args[i].type;
+  }
+  const Value &retVal = block.ops.back().results.front();
+  std::cout << ") -> " << retVal.type << " {\n";
+
+  for (const Operation &op : block.ops) {
+    std::cout << "  ";
+    if (!op.results.empty()) {
+      std::cout << "%" << op.results[0].id << " = ";
+    }
+    std::cout << "\"" << op.name << "\"(";
+    for (std::size_t i = 0; i < op.operands.size(); ++i) {
+      if (i > 0) std::cout << ", ";
+      std::cout << "%" << op.operands[i].id;
+    }
+    std::cout << ") : (";
+    for (std::size_t i = 0; i < op.operands.size(); ++i) {
+      if (i > 0) std::cout << ", ";
+      std::cout << op.operands[i].type;
+    }
+    std::cout << ") -> " << op.results[0].type << "\n";
+  }
+
+  std::cout << "  return %" << retVal.id << " : " << retVal.type << "\n";
+  std::cout << "}\n";
+}
+
+}  // namespace toy
+
+int main() {
+  using namespace toy;
+
+  // 定义两个函数参数：%0: i32, %1: i32
+  Value arg0{0, "i32"};
+  Value arg1{1, "i32"};
+
+  // 拼装两条 IR 指令：
+  //   %2 = arith.addi %0, %1
+  //   %3 = arith.muli %2, %1
+  Block block;
+  block.push(Operation("arith.addi", {arg0, arg1}, {Value{2, "i32"}}));
+  block.push(Operation("arith.muli", {Value{2, "i32"}, arg1}, {Value{3, "i32"}}));
+
+  // 打印 IR（注意：这里用初始化列表传 args 也会拷贝 arg0/arg1，为了纯粹统计 IR 构造开销，先记录拷贝数）
+  int ir_build_copies = Value::copy_count;
+
+  printDemoFunction({arg0, arg1}, block);
+
+  std::cout << "\n[统计] 构造这两条 IR 期间，Value 对象共被拷贝 "
+            << ir_build_copies << " 次\n";
+  std::cout << "[统计] 加上打印传参后，累计拷贝 " << Value::copy_count << " 次\n";
+  std::cout << "[统计] 基本块里存了 " << block.ops.size()
+            << " 个 Operation，每个 Operation 都揣着自己的 Value 副本\n";
+  return 0;
+}
+```
+
+## L1_08_lambda_and_virtual.cpp [#l1-08-lambda-and-virtual]
+
+**层级**：`L1` · L1_08_lambda_and_virtual.cpp —— L1 补齐高频基础：Lambda、传统虚函数多态，以及 auto/enum class/std::optional
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L1_08_lambda_and_virtual.cpp -o L1_08_lambda_and_virtual && ./L1_08_lambda_and_virtual
+```
+
+```cpp title="labs/00-mlir-cpp/L1_08_lambda_and_virtual.cpp"
+// L1_08_lambda_and_virtual.cpp —— L1 补齐高频基础：Lambda、传统虚函数多态，以及 auto/enum class/std::optional
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L1_08_lambda_and_virtual.cpp -o L1_08_lambda_and_virtual && ./L1_08_lambda_and_virtual
+
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <type_traits>
+#include <vector>
+
+// ============================================================================
+// 1. enum class（强类型枚举）+ std::optional（可能为空的返回值）
+// ============================================================================
+enum class OpKind { Add, Mul, Const };
+
+// 用 std::optional<int> 表达“可能查得到，也可能查不到”，比返回 -1 更安全清晰
+std::optional<int> lookupConstant(OpKind kind) {
+  if (kind == OpKind::Const) return 42;
+  return std::nullopt;  // 表示“没有值”
+}
+
+// ============================================================================
+// 2. 传统面向对象继承 + 虚函数（virtual / override / 纯虚函数 = 0）
+//    学完这里，去 L2 看 CRTP 时你就能一眼体会“去掉虚表指针”是什么意思！
+// ============================================================================
+struct BaseOp {
+  // 虚析构函数：凡是有虚函数的基类，必须写 virtual ~BaseOp()，
+  // 否则通过基类指针销毁派生类对象时会漏调派生类析构函数！
+  virtual ~BaseOp() = default;
+
+  // 纯虚函数（= 0）：规定“所有派生类必须自己实现 print()”
+  virtual void print() const = 0;
+};
+
+struct VirtualAddOp : BaseOp {
+  int lhs;
+  int rhs;
+
+  VirtualAddOp(int a, int b) : lhs(a), rhs(b) {}
+
+  // override：让编译器帮忙检查“我确实重写了基类的虚函数”，防拼写错误
+  void print() const override {
+    std::cout << "  [virtual] my.add(" << lhs << ", " << rhs << ")\n";
+  }
+};
+
+struct VirtualLoadOp : BaseOp {
+  int addr;
+  explicit VirtualLoadOp(int a) : addr(a) {}
+
+  void print() const override {
+    std::cout << "  [virtual] my.load(%addr" << addr << ")\n";
+  }
+};
+
+// 接收 Lambda 回调的通用遍历函数（这就是 MLIR 里 op->walk(...) 的写法原型）
+template <typename Func>
+void forEachOp(const std::vector<std::unique_ptr<BaseOp>> &ops, Func callback) {
+  for (const auto &opPtr : ops) {  // 范围 for + auto 自动推导类型 + const & 零拷贝
+    callback(*opPtr);
+  }
+}
+
+int main() {
+  std::cout << "== 1. enum class + std::optional ==\n";
+  auto v1 = lookupConstant(OpKind::Const);
+  auto v2 = lookupConstant(OpKind::Add);
+  std::cout << "  Const 查表: has_value=" << std::boolalpha << v1.has_value()
+            << ", value=" << *v1 << "\n";
+  std::cout << "  Add   查表: has_value=" << v2.has_value() << "\n\n";
+
+  std::cout << "== 2. 传统虚函数多态 + Lambda 回调 ==\n";
+  std::vector<std::unique_ptr<BaseOp>> ops;
+  ops.push_back(std::make_unique<VirtualAddOp>(3, 4));
+  ops.push_back(std::make_unique<VirtualLoadOp>(8));
+
+  int visited = 0;
+  // Lambda 表达式：[&visited] 按引用捕获外部变量，(const BaseOp &op) 是回调参数
+  forEachOp(ops, [&visited](const BaseOp &op) {
+    op.print();  // 运行期通过虚表分派到 VirtualAddOp 或 VirtualLoadOp
+    ++visited;
+  });
+  std::cout << "  Lambda 共访问了 " << visited << " 个操作\n\n";
+
+  std::cout << "== 3. 虚函数表的代价（对比 L2_02 的 CRTP！）==\n";
+  std::cout << "  sizeof(VirtualAddOp)         = " << sizeof(VirtualAddOp)
+            << " 字节 (两个 int 只要 8 字节，多出 8 字节是隐藏的虚表指针 vptr!)\n";
+  std::cout << "  sizeof(VirtualLoadOp)        = " << sizeof(VirtualLoadOp)
+            << " 字节 (一个 int 只要 4 字节，含 vptr + 内存对齐变成 16 字节!)\n";
+  std::cout << "  is_polymorphic<VirtualAddOp> = "
+            << std::is_polymorphic<VirtualAddOp>::value << " (多态类型)\n";
+
+  return 0;
+}
+```
+
+## L2_01_template_specialization.cpp [#l2-01-template-specialization]
+
+**层级**：`L2` · L2_01_template_specialization.cpp —— L2 现代惯用法：模板特化 + 编译期分支（if constexpr / enable_if）
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L2_01_template_specialization.cpp -o L2_01_template_specialization && ./L2_01_template_specialization
+```
+
+```cpp title="labs/00-mlir-cpp/L2_01_template_specialization.cpp"
+// L2_01_template_specialization.cpp —— L2 现代惯用法：模板特化 + 编译期分支（if constexpr / enable_if）
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L2_01_template_specialization.cpp -o L2_01_template_specialization && ./L2_01_template_specialization
+
+#include <iostream>
+#include <type_traits>
+
+// ============================================================================
+// 1. 模板特化（Template Specialization）：给“通用模具”写特定类型的“特例版本”
+//    在 MLIR 里，像 TypeID、DenseMapInfo<T>、AttrOrTypePrinter 都大量用模板特化
+// ============================================================================
+
+// 通用模板（兜底版本）
+template <typename T>
+struct TypeName {
+  static const char *get() { return "unknown"; }
+};
+
+// 全特化版本：当 T == int 时，走这里
+template <>
+struct TypeName<int> {
+  static const char *get() { return "i32"; }
+};
+
+// 全特化版本：当 T == float 时，走这里
+template <>
+struct TypeName<float> {
+  static const char *get() { return "f32"; }
+};
+
+// 偏特化版本：只要 T 是“某种类型的指针 U*”，都走这里
+template <typename U>
+struct TypeName<U *> {
+  static const char *get() { return "ptr<...>"; }
+};
+
+// ============================================================================
+// 2. 编译期分支：C++17 的 if constexpr vs 传统 std::enable_if
+// ============================================================================
+
+// C++17 写法（直观推荐）：不成立的分支在编译期直接丢弃，根本不会生成机器码
+template <typename T>
+void describeNumber(T value) {
+  if constexpr (std::is_integral_v<T>) {
+    std::cout << "  [if constexpr] " << value << " 是整数类型 -> 可做位运算\n";
+  } else if constexpr (std::is_floating_point_v<T>) {
+    std::cout << "  [if constexpr] " << value << " 是浮点类型 -> 走 IEEE-754\n";
+  } else {
+    std::cout << "  [if constexpr] 其他类型\n";
+  }
+}
+
+// 传统 C++14/LLVM 老代码常见写法：std::enable_if（条件不满足时把该函数重载屏蔽掉）
+template <typename T, typename std::enable_if<std::is_integral<T>::value, int>::type = 0>
+const char *kindByEnableIf(T) {
+  return "整数重载命中 (enable_if)";
+}
+
+template <typename T, typename std::enable_if<std::is_floating_point<T>::value, int>::type = 0>
+const char *kindByEnableIf(T) {
+  return "浮点重载命中 (enable_if)";
+}
+
+int main() {
+  std::cout << "== 1. 模板特化（根据类型在编译期分派）==\n";
+  std::cout << "  TypeName<int>    = " << TypeName<int>::get() << "\n";
+  std::cout << "  TypeName<float>  = " << TypeName<float>::get() << "\n";
+  std::cout << "  TypeName<int*>   = " << TypeName<int *>::get() << "\n";
+  std::cout << "  TypeName<double> = " << TypeName<double>::get() << "\n\n";
+
+  std::cout << "== 2. 编译期分支（if constexpr）==\n";
+  describeNumber(42);
+  describeNumber(3.14f);
+
+  std::cout << "\n== 3. 老代码里常见的 std::enable_if ==\n";
+  std::cout << "  kindByEnableIf(42)    = " << kindByEnableIf(42) << "\n";
+  std::cout << "  kindByEnableIf(3.14f) = " << kindByEnableIf(3.14f) << "\n";
+
+  return 0;
+}
+```
+
+## L2_02_crtp_and_traits.cpp [#l2-02-crtp-and-traits]
+
+**层级**：`L2` · L2_02_crtp_and_traits.cpp —— L2.3：CRTP 与 Traits，MLIR 的零开销抽象灵魂
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L2_02_crtp_and_traits.cpp -o L2_02_crtp_and_traits && ./L2_02_crtp_and_traits
+```
+
+```cpp title="labs/00-mlir-cpp/L2_02_crtp_and_traits.cpp"
+// L2_02_crtp_and_traits.cpp —— L2.3：CRTP 与 Traits，MLIR 的零开销抽象灵魂
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L2_02_crtp_and_traits.cpp -o L2_02_crtp_and_traits && ./L2_02_crtp_and_traits
+
+#include <iostream>
+#include <type_traits>  // std::is_base_of, std::is_polymorphic
+
+namespace toy_crtp {
+
+// 1. Traits：一组空结构体，只用来给操作贴“能力标签”
+//    得益于 C++ 的空基类优化（EBO），继承它们不占额外内存！
+struct Pure {};         // 无副作用
+struct Commutative {};  // 操作数可交换（a + b == b + a）
+
+// 2. CRTP 基类：派生类把自己作为模板参数 ConcreteType 传进来
+template <typename ConcreteType>
+class Op {
+ public:
+  // 编译期向下转型：没有任何虚函数表和运行时开销
+  ConcreteType &self() { return *static_cast<ConcreteType *>(this); }
+  const ConcreteType &self() const {
+    return *static_cast<const ConcreteType *>(this);
+  }
+
+  // 统一接口只写一次，分派到派生类的 printImpl()
+  void print() const { self().printImpl(); }
+
+  static const char *name() { return ConcreteType::getName(); }
+};
+
+// 3. 具体操作：继承 CRTP 基类 + 贴上需要的 Trait 标签
+struct AddOp : Op<AddOp>, Pure, Commutative {
+  int lhs;
+  int rhs;
+
+  AddOp(int a, int b) : lhs(a), rhs(b) {}
+
+  static const char *getName() { return "my.add"; }
+  void printImpl() const {
+    std::cout << "  " << getName() << "(" << lhs << ", " << rhs << ")\n";
+  }
+};
+
+struct LoadOp : Op<LoadOp> {  // 读内存不是 Pure，也不可交换，所以不贴那两个标签
+  int addr;
+
+  explicit LoadOp(int a) : addr(a) {}
+
+  static const char *getName() { return "my.load"; }
+  void printImpl() const {
+    std::cout << "  " << getName() << "(%addr" << addr << ")\n";
+  }
+};
+
+// 4. 编译期查询：检查某个 OpT 是否贴了某个 Trait 标签
+template <typename OpT, typename Trait>
+constexpr bool hasTrait() {
+  return std::is_base_of<Trait, OpT>::value;
+}
+
+// 5. 演示 C++17 编译期分支（if constexpr）：只对带 Commutative 标签的操作生效
+template <typename OpT>
+void describeOptimization(const OpT &) {
+  std::cout << "  [" << OpT::name() << "] ";
+  if constexpr (hasTrait<OpT, Commutative>()) {
+    std::cout << "支持交换律，可以把常量操作数统一挪到右边！\n";
+  } else {
+    std::cout << "不支持交换律，不能随便交换操作数。\n";
+  }
+}
+
+}  // namespace toy_crtp
+
+int main() {
+  using namespace toy_crtp;
+
+  AddOp add(3, 4);
+  LoadOp load(8);
+
+  std::cout << "== CRTP：接口只写一次，派生类自动获得 ==\n";
+  add.print();
+  load.print();
+
+  std::cout << "\n== Traits：能力编码进类型，编译期可查 ==\n";
+  std::cout << std::boolalpha;
+  std::cout << "  hasTrait<AddOp, Pure>()        = " << hasTrait<AddOp, Pure>()
+            << "\n";
+  std::cout << "  hasTrait<LoadOp, Pure>()       = " << hasTrait<LoadOp, Pure>()
+            << "\n";
+  std::cout << "  hasTrait<AddOp, Commutative>() = "
+            << hasTrait<AddOp, Commutative>() << "\n";
+
+  std::cout << "\n== 编译期分支（if constexpr）==\n";
+  describeOptimization(add);
+  describeOptimization(load);
+
+  std::cout << "\n== 零开销证据 ==\n";
+  std::cout << "  sizeof(AddOp)         = " << sizeof(AddOp)
+            << " 字节 (正好两个 int，没有多余字节)\n";
+  std::cout << "  sizeof(LoadOp)        = " << sizeof(LoadOp)
+            << " 字节 (正好一个 int)\n";
+  std::cout << "  is_polymorphic<AddOp> = "
+            << std::is_polymorphic<AddOp>::value
+            << "  (没有虚函数表!)\n";
+
+  return 0;
+}
+```
+
+## L3_01_llvm_utils_demo.cpp [#l3-01-llvm-utils-demo]
+
+**层级**：`L3` · L3_01_llvm_utils_demo.cpp —— L3 LLVM 工具库核心思想演示（纯 C++17 零依赖模拟）
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L3_01_llvm_utils_demo.cpp -o L3_01_llvm_utils_demo && ./L3_01_llvm_utils_demo
+```
+
+```cpp title="labs/00-mlir-cpp/L3_01_llvm_utils_demo.cpp"
+// L3_01_llvm_utils_demo.cpp —— L3 LLVM 工具库核心思想演示（纯 C++17 零依赖模拟）
+// 让你不装 LLVM 也能看懂 StringRef / ArrayRef / SmallVector / LogicalResult 的原理
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L3_01_llvm_utils_demo.cpp -o L3_01_llvm_utils_demo && ./L3_01_llvm_utils_demo
+
+#include <cstddef>
+#include <iostream>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace toy_llvm {
+
+// 1. 模拟 llvm::StringRef（本质就是 C++17 的 std::string_view：指针 + 长度，不拷贝、不拥有内存）
+using StringRef = std::string_view;
+
+// 2. 模拟 llvm::ArrayRef<T>（只读数组视图：指针 + 元素个数）
+//    不管是 std::vector 还是 C 风格数组，传给它都是零拷贝！
+template <typename T>
+class ArrayRef {
+  const T *data_ = nullptr;
+  std::size_t size_ = 0;
+
+ public:
+  ArrayRef() = default;
+  ArrayRef(const std::vector<T> &vec) : data_(vec.data()), size_(vec.size()) {}
+
+  template <std::size_t N>
+  ArrayRef(const T (&arr)[N]) : data_(arr), size_(N) {}
+
+  std::size_t size() const { return size_; }
+  const T *begin() const { return data_; }
+  const T *end() const { return data_ + size_; }
+};
+
+// 3. 模拟 llvm::SmallVector<T, N>（小数据放栈上，超过 N 才转堆上）
+template <typename T, std::size_t InlineCap>
+class SmallVector {
+  T inlineBuf_[InlineCap];
+  std::size_t inlineSize_ = 0;
+  std::vector<T> heapBuf_;
+  bool onHeap_ = false;
+
+ public:
+  void push_back(const T &val) {
+    if (!onHeap_) {
+      if (inlineSize_ < InlineCap) {
+        inlineBuf_[inlineSize_++] = val;
+        return;
+      }
+      // 超过栈内容量，一次性迁移到堆上
+      heapBuf_.assign(inlineBuf_, inlineBuf_ + inlineSize_);
+      onHeap_ = true;
+    }
+    heapBuf_.push_back(val);
+  }
+
+  bool isOnStack() const { return !onHeap_; }
+  std::size_t size() const { return onHeap_ ? heapBuf_.size() : inlineSize_; }
+};
+
+// 4. 模拟 mlir::LogicalResult 与 mlir::FailureOr<T>
+struct LogicalResult {
+  bool succeeded;
+  static LogicalResult success() { return {true}; }
+  static LogicalResult failure() { return {false}; }
+};
+
+inline bool succeeded(LogicalResult r) { return r.succeeded; }
+inline bool failed(LogicalResult r) { return !r.succeeded; }
+
+// 带值的成功/失败（类似 mlir::FailureOr<T>）
+template <typename T>
+using FailureOr = std::optional<T>;
+
+}  // namespace toy_llvm
+
+using namespace toy_llvm;
+
+// 函数签名对比真实 MLIR：参数是 StringRef 和 ArrayRef，按值传递但完全零拷贝！
+LogicalResult printOpSignature(StringRef opName, ArrayRef<int> shape) {
+  if (opName.empty()) return LogicalResult::failure();
+  std::cout << "  op=\"" << opName << "\", shape=[";
+  bool first = true;
+  for (int dim : shape) {
+    if (!first) std::cout << "x";
+    std::cout << dim;
+    first = false;
+  }
+  std::cout << "]\n";
+  return LogicalResult::success();
+}
+
+FailureOr<int> parsePositiveBitWidth(int bits) {
+  if (bits <= 0) return std::nullopt;
+  return bits;
+}
+
+int main() {
+  std::cout << "== 1. StringRef + ArrayRef（统一接收 vector / C 数组，零拷贝）==\n";
+  std::vector<int> vecShape = {1, 3, 224, 224};
+  int cArrayShape[] = {16, 64};
+
+  if (succeeded(printOpSignature("tosa.conv2d", vecShape))) {
+    std::cout << "    -> LogicalResult: success()\n";
+  }
+  if (succeeded(printOpSignature("linalg.matmul", cArrayShape))) {
+    std::cout << "    -> LogicalResult: success()\n";
+  }
+  if (failed(printOpSignature("", vecShape))) {
+    std::cout << "  空名字校验 -> LogicalResult: failure()\n";
+  }
+
+  std::cout << "\n== 2. SmallVector<int, 4>（<=4 在栈上，>4 自动升堆）==\n";
+  SmallVector<int, 4> dims;
+  dims.push_back(1);
+  dims.push_back(3);
+  dims.push_back(224);
+  std::cout << "  放入 3 个元素: size=" << dims.size()
+            << ", 是否还在栈上=" << std::boolalpha << dims.isOnStack() << "\n";
+  dims.push_back(224);
+  dims.push_back(8);  // 第 5 个元素触发升堆
+  std::cout << "  放入 5 个元素: size=" << dims.size()
+            << ", 是否还在栈上=" << dims.isOnStack() << "\n";
+
+  std::cout << "\n== 3. FailureOr<int> / std::optional（不用异常表达“可能失败”）==\n";
+  auto ok = parsePositiveBitWidth(32);
+  auto bad = parsePositiveBitWidth(-8);
+  std::cout << "  parse(32) -> has_value=" << ok.has_value()
+            << ", value=" << *ok << "\n";
+  std::cout << "  parse(-8) -> has_value=" << bad.has_value() << "\n";
+
+  return 0;
+}
+```
+
+## L4_01_rtti_and_interning.cpp [#l4-01-rtti-and-interning]
+
+**层级**：`L4` · L4_01_rtti_and_interning.cpp —— L4.2 & L4.3：MLIR 的两个“反常识”设计
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L4_01_rtti_and_interning.cpp -o L4_01_rtti_and_interning && ./L4_01_rtti_and_interning
+```
+
+```cpp title="labs/00-mlir-cpp/L4_01_rtti_and_interning.cpp"
+// L4_01_rtti_and_interning.cpp —— L4.2 & L4.3：MLIR 的两个“反常识”设计
+//   (A) 不用 dynamic_cast，改用 classof + isa / dyn_cast / cast
+//   (B) 类型唯一化（Interning）：指针相等 == 类型相等
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L4_01_rtti_and_interning.cpp -o L4_01_rtti_and_interning && ./L4_01_rtti_and_interning
+
+#include <cassert>
+#include <iostream>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+// ============================================================================
+// 部分 A：LLVM/MLIR 风格的轻量级类型判断（不依赖 C++ RTTI / 虚函数表）
+// ============================================================================
+namespace toy_rtti {
+
+struct Operation {
+  std::string name;
+  explicit Operation(std::string n) : name(std::move(n)) {}
+};
+
+struct AddOp : Operation {
+  int lhs, rhs;
+  AddOp(int a, int b) : Operation("my.add"), lhs(a), rhs(b) {}
+
+  // 每个派生类自己声明“我认哪种 Operation”
+  static bool classof(const Operation *op) { return op->name == "my.add"; }
+};
+
+struct ConstantOp : Operation {
+  int value;
+  explicit ConstantOp(int v) : Operation("my.constant"), value(v) {}
+
+  static bool classof(const Operation *op) { return op->name == "my.constant"; }
+};
+
+// 三个核心模板函数 —— 这就是 LLVM/MLIR 里 isa / dyn_cast / cast 的本质
+template <class To, class From>
+bool isa(const From *v) {
+  return v != nullptr && To::classof(v);
+}
+
+template <class To, class From>
+To *dyn_cast(From *v) {
+  return isa<To>(v) ? static_cast<To *>(v) : nullptr;
+}
+
+template <class To, class From>
+To *cast(From *v) {
+  assert(isa<To>(v) && "cast 用错了类型！");
+  return static_cast<To *>(v);
+}
+
+}  // namespace toy_rtti
+
+// ============================================================================
+// 部分 B：类型唯一化（Type Interning）与 MLIRContext
+// ============================================================================
+namespace toy_type {
+
+// 真正存放类型数据的地方（整个程序里每种类型只存一份）
+struct TypeStorage {
+  std::string name;
+};
+
+// 暴露给用户的 Type：只是一个轻量的“指针句柄”
+class Type {
+  const TypeStorage *storage_;
+
+ public:
+  explicit Type(const TypeStorage *s) : storage_(s) {}
+
+  // 核心魔法：类型相等 == 指针地址相等，O(1) 整数比较，不用逐字符比字符串！
+  bool operator==(Type other) const { return storage_ == other.storage_; }
+  bool operator!=(Type other) const { return storage_ != other.storage_; }
+
+  const std::string &name() const { return storage_->name; }
+  const void *rawPtr() const { return static_cast<const void *>(storage_); }
+};
+
+// MLIRContext：相当于“类型户口本”，集中拥有所有 TypeStorage 的生命周期
+class MLIRContext {
+  std::vector<std::unique_ptr<TypeStorage>> pool_;
+  std::unordered_map<std::string, Type> cache_;
+
+ public:
+  Type get(const std::string &typeName) {
+    auto it = cache_.find(typeName);
+    if (it != cache_.end()) {
+      return it->second;  // 命中缓存：直接返回指向同一份实体的句柄
+    }
+    pool_.push_back(std::make_unique<TypeStorage>(TypeStorage{typeName}));
+    Type handle{pool_.back().get()};
+    cache_.emplace(typeName, handle);
+    return handle;
+  }
+
+  std::size_t uniqueCount() const { return pool_.size(); }
+};
+
+}  // namespace toy_type
+
+int main() {
+  std::cout << "== (A) isa / dyn_cast / cast ==\n";
+  {
+    using namespace toy_rtti;
+
+    AddOp add(3, 4);
+    ConstantOp cst(42);
+
+    // 用基类指针统一存放不同操作
+    Operation *op1 = &add;
+    Operation *op2 = &cst;
+
+    if (isa<AddOp>(op1)) {
+      auto *a = cast<AddOp>(op1);
+      std::cout << "  isa<AddOp>(op1) -> 命中: " << a->name << "(" << a->lhs
+                << ", " << a->rhs << ")\n";
+    }
+
+    // 规范用法：不要先 isa 再 cast，不确定类型时直接 dyn_cast！
+    if (auto *c = dyn_cast<ConstantOp>(op1)) {
+      std::cout << "  dyn_cast<ConstantOp>(op1) -> 命中，值 = " << c->value
+                << "\n";
+    } else {
+      std::cout << "  dyn_cast<ConstantOp>(op1) -> 未命中，返回 nullptr\n";
+    }
+
+    if (auto *c = dyn_cast<ConstantOp>(op2)) {
+      std::cout << "  dyn_cast<ConstantOp>(op2) -> 命中，值 = " << c->value
+                << "\n";
+    }
+  }
+
+  std::cout << "\n== (B) 类型唯一化：指针相等就是类型相等 ==\n";
+  {
+    using namespace toy_type;
+
+    MLIRContext ctx;
+    Type i32a = ctx.get("i32");
+    Type i32b = ctx.get("i32");
+    Type f32 = ctx.get("f32");
+
+    std::cout << "  get() 三次调用后，池中实体数量 = " << ctx.uniqueCount()
+              << "  (i32 只存了一份)\n";
+    std::cout << "  i32a == i32b ? " << std::boolalpha << (i32a == i32b)
+              << "   (比较的只是一个指针，O(1))\n";
+    std::cout << "  i32a == f32  ? " << (i32a == f32) << "\n";
+    std::cout << "  sizeof(Type) = " << sizeof(Type)
+              << " 字节 (值传递拷贝成本极低)\n";
+  }
+
+  return 0;
+}
+```
+
+## L4_02_walk_and_rewrite.cpp [#l4-02-walk-and-rewrite]
+
+**层级**：`L4` · L4_02_walk_and_rewrite.cpp —— L4.6：遍历（walk）与贪心模式重写（RewritePattern）
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L4_02_walk_and_rewrite.cpp -o L4_02_walk_and_rewrite && ./L4_02_walk_and_rewrite
+```
+
+```cpp title="labs/00-mlir-cpp/L4_02_walk_and_rewrite.cpp"
+// L4_02_walk_and_rewrite.cpp —— L4.6：遍历（walk）与贪心模式重写（RewritePattern）
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L4_02_walk_and_rewrite.cpp -o L4_02_walk_and_rewrite && ./L4_02_walk_and_rewrite
+
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace toy_rewrite {
+
+// MLIR 风格的返回值：不用异常，用 Success / Failure 表达“是否成功匹配并重写”
+enum class LogicalResult { Success, Failure };
+
+struct Operation {
+  int result;        // 结果编号，例如 %2 对应 2
+  std::string name;  // "const", "add", "mul"
+  int lhs = -1;      // 左操作数编号
+  int rhs = -1;      // 右操作数编号
+  int constVal = 0;  // 仅当 name == "const" 时有效
+  bool erased = false;
+};
+
+using Block = std::vector<Operation>;
+
+// 遍历助手：对基本块里每个“未被删除”的操作执行回调 fn（常配合 Lambda 使用）
+template <typename Func>
+void walk(Block &block, Func fn) {
+  for (Operation &op : block) {
+    if (!op.erased) {
+      fn(op);
+    }
+  }
+}
+
+// 辅助查询：如果编号为 id 的值是一个常量，返回它的整数值；否则返回 std::nullopt
+std::optional<int> findConst(const Block &block, int id) {
+  for (const Operation &op : block) {
+    if (!op.erased && op.result == id && op.name == "const") {
+      return op.constVal;
+    }
+  }
+  return std::nullopt;
+}
+
+// 重写模式接口（类似 MLIR 的 mlir::RewritePattern）
+struct RewritePattern {
+  virtual ~RewritePattern() = default;
+  virtual const char *patternName() const = 0;
+  virtual LogicalResult matchAndRewrite(Block &block, Operation &op) = 0;
+};
+
+// 模式 1：x + 0 -> x  或  0 + x -> x
+struct AddZeroFold : RewritePattern {
+  const char *patternName() const override { return "add-zero-fold"; }
+
+  LogicalResult matchAndRewrite(Block &block, Operation &op) override {
+    if (op.name != "add") return LogicalResult::Failure;
+
+    int keep = -1;
+    if (findConst(block, op.rhs) == 0) {
+      keep = op.lhs;
+    } else if (findConst(block, op.lhs) == 0) {
+      keep = op.rhs;
+    } else {
+      return LogicalResult::Failure;
+    }
+
+    // 用 walk + Lambda，把后续所有引用了 op.result 的地方替换成 keep
+    walk(block, [&](Operation &user) {
+      if (user.lhs == op.result) user.lhs = keep;
+      if (user.rhs == op.result) user.rhs = keep;
+    });
+    op.erased = true;
+    return LogicalResult::Success;
+  }
+};
+
+// 模式 2：x * 1 -> x  或  1 * x -> x
+struct MulOneFold : RewritePattern {
+  const char *patternName() const override { return "mul-one-fold"; }
+
+  LogicalResult matchAndRewrite(Block &block, Operation &op) override {
+    if (op.name != "mul") return LogicalResult::Failure;
+
+    int keep = -1;
+    if (findConst(block, op.rhs) == 1) {
+      keep = op.lhs;
+    } else if (findConst(block, op.lhs) == 1) {
+      keep = op.rhs;
+    } else {
+      return LogicalResult::Failure;
+    }
+
+    walk(block, [&](Operation &user) {
+      if (user.lhs == op.result) user.lhs = keep;
+      if (user.rhs == op.result) user.rhs = keep;
+    });
+    op.erased = true;
+    return LogicalResult::Success;
+  }
+};
+
+// 贪心驱动器（类似 MLIR 的 applyPatternsAndFoldGreedily）：反复运行直到不动点
+int applyGreedy(Block &block,
+                const std::vector<std::unique_ptr<RewritePattern>> &patterns) {
+  int totalFolds = 0;
+  int round = 0;
+  bool changed = true;
+
+  while (changed) {
+    changed = false;
+    ++round;
+    for (const auto &p : patterns) {
+      for (Operation &op : block) {
+        if (!op.erased &&
+            p->matchAndRewrite(block, op) == LogicalResult::Success) {
+          std::cout << "  第 " << round << " 轮: 模式 " << p->patternName()
+                    << " 命中 %" << op.result << " -> 已折叠\n";
+          changed = true;
+          ++totalFolds;
+        }
+      }
+    }
+  }
+  return totalFolds;
+}
+
+void printBlock(const Block &block) {
+  for (const Operation &op : block) {
+    if (op.erased) continue;
+    if (op.name == "const") {
+      std::cout << "  %" << op.result << " = const " << op.constVal << "\n";
+    } else {
+      std::cout << "  %" << op.result << " = " << op.name << " %" << op.lhs
+                << ", %" << op.rhs << "\n";
+    }
+  }
+}
+
+int countAlive(const Block &block) {
+  int count = 0;
+  for (const Operation &op : block) {
+    if (!op.erased) ++count;
+  }
+  return count;
+}
+
+}  // namespace toy_rewrite
+
+int main() {
+  using namespace toy_rewrite;
+
+  // 构造一段待优化的 IR：
+  //   %0 = const 0
+  //   %1 = const 7
+  //   %2 = add %1, %0     <-- 可折叠为 %1
+  //   %3 = mul %2, %1     <-- %2 被替换为 %1，变成 mul %1, %1
+  //   %4 = const 1
+  //   %5 = mul %3, %4     <-- 可折叠为 %3
+  Block block = {
+      {0, "const", -1, -1, 0, false},
+      {1, "const", -1, -1, 7, false},
+      {2, "add", 1, 0, 0, false},
+      {3, "mul", 2, 1, 0, false},
+      {4, "const", -1, -1, 1, false},
+      {5, "mul", 3, 4, 0, false},
+  };
+
+  int beforeCount = countAlive(block);
+  std::cout << "== 优化前 ==\n";
+  printBlock(block);
+
+  std::vector<std::unique_ptr<RewritePattern>> patterns;
+  patterns.push_back(std::make_unique<AddZeroFold>());
+  patterns.push_back(std::make_unique<MulOneFold>());
+
+  std::cout << "\n== 模式重写（跑到不动点）==\n";
+  int folds = applyGreedy(block, patterns);
+
+  int afterCount = countAlive(block);
+  std::cout << "\n== 优化后 ==\n";
+  printBlock(block);
+
+  std::cout << "\n共折叠 " << folds << " 次；IR 从 " << beforeCount
+            << " 个操作缩减到 " << afterCount << " 个。\n";
+  return 0;
+}
+```
+
+## L4_03_ownership_and_error.cpp [#l4-03-ownership-and-error]
+
+**层级**：`L4` · L4_03_ownership_and_error.cpp —— L4.7：编译器代码的两条红线（RAII 所有权 + 无异常错误处理）
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L4_03_ownership_and_error.cpp -o L4_03_ownership_and_error && ./L4_03_ownership_and_error
+```
+
+```cpp title="labs/00-mlir-cpp/L4_03_ownership_and_error.cpp"
+// L4_03_ownership_and_error.cpp —— L4.7：编译器代码的两条红线（RAII 所有权 + 无异常错误处理）
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L4_03_ownership_and_error.cpp -o L4_03_ownership_and_error && ./L4_03_ownership_and_error
+
+#include <iostream>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace toy_raii {
+
+// 1. 树状所有权：Module 拥有 Region，Region 拥有多个 Operation
+//    绝不手写 new / delete，全部交给 std::unique_ptr 自动释放！
+struct Operation {
+  std::string name;
+  int numOperands;
+
+  Operation(std::string n, int k) : name(std::move(n)), numOperands(k) {}
+  ~Operation() { std::cout << "    [析构] " << name << " 释放\n"; }
+};
+
+struct Region {
+  std::vector<std::unique_ptr<Operation>> ops;
+
+  void add(std::string name, int nOps) {
+    ops.push_back(std::make_unique<Operation>(std::move(name), nOps));
+  }
+
+  ~Region() {
+    std::cout << "  [析构] Region 释放，里面 " << ops.size()
+              << " 个操作随之释放\n";
+    // 离开这里时，vector 自动销毁里面的每个 unique_ptr<Operation>
+  }
+};
+
+struct Module {
+  std::unique_ptr<Region> body;
+
+  Module() : body(std::make_unique<Region>()) {}
+  ~Module() { std::cout << "[析构] Module 释放\n"; }
+};
+
+// 2. 失败用返回值表达，而不是 throw 异常（类似 MLIR 的 FailureOr<T>）
+template <typename T>
+class Result {
+  std::optional<T> value_;
+  std::string error_;
+
+  Result() = default;
+
+ public:
+  static Result success(T v) {
+    Result r;
+    r.value_ = std::move(v);
+    return r;
+  }
+
+  static Result failure(std::string msg) {
+    Result r;
+    r.error_ = std::move(msg);
+    return r;
+  }
+
+  bool ok() const { return value_.has_value(); }
+  T &value() { return *value_; }
+  const T &value() const { return *value_; }
+  const std::string &error() const { return error_; }
+};
+
+Result<std::unique_ptr<Module>> buildModule(int nOps) {
+  if (nOps <= 0) {
+    return Result<std::unique_ptr<Module>>::failure("操作数量必须为正数");
+  }
+  auto m = std::make_unique<Module>();
+  for (int i = 0; i < nOps; ++i) {
+    m->body->add("arith.addi", 2);
+  }
+  return Result<std::unique_ptr<Module>>::success(std::move(m));
+}
+
+}  // namespace toy_raii
+
+int main() {
+  using namespace toy_raii;
+
+  std::cout << "== 成功的构建（注意离开作用域时的析构顺序）==\n";
+  {
+    auto res = buildModule(3);
+    if (res.ok()) {
+      std::cout << "  构建成功，操作数 = " << res.value()->body->ops.size()
+                << "\n";
+    }
+  }  // <-- res 在此处离开作用域，自动触发 Module -> Region -> Operation 级联析构
+  std::cout << "  —— 离开作用域，整棵 IR 自动释放，零泄漏\n";
+
+  std::cout << "\n== 失败的构建：不抛异常，返回错误信息 ==\n";
+  {
+    auto bad = buildModule(0);
+    std::cout << "  ok() = " << std::boolalpha << bad.ok() << "\n";
+    std::cout << "  错误信息 = " << bad.error() << "\n";
+  }
+
+  std::cout << "\n== 所有权只能移动，不能拷贝（编译器帮你拦错）==\n";
+  {
+    auto a = std::make_unique<Module>();
+    // auto c = a;  // <-- 如果取消注释，编译器会直接报错：unique_ptr 禁止拷贝！
+    auto b = std::move(a);  // 所有权从 a 转移到 b
+    std::cout << "  移动后 a 是否为空: " << (a == nullptr ? "是" : "否") << "\n";
+    std::cout << "  移动后 b 是否持有 Module: " << (b != nullptr ? "是" : "否")
+              << "\n";
+  }
+
+  return 0;
+}
+```
+
+## L4_04_nested_ir_and_builder.cpp [#l4-04-nested-ir-and-builder]
+
+**层级**：`L4` · L4_04_nested_ir_and_builder.cpp —— L4 设计思路补强：
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L4_04_nested_ir_and_builder.cpp -o L4_04_nested_ir_and_builder && ./L4_04_nested_ir_and_builder
+```
+
+```cpp title="labs/00-mlir-cpp/L4_04_nested_ir_and_builder.cpp"
+// L4_04_nested_ir_and_builder.cpp —— L4 设计思路补强：
+//   1. MLIR 的五层嵌套 IR（Operation -> Region -> Block -> Operation）
+//   2. Operand（SSA 动态值）vs Attribute（编译期静态属性）+ Location（源码位置）
+//   3. OpBuilder（维护插入点 + create 创建操作）
+//   4. 递归 walk() 与 Def-Use 链（replaceAllUsesWith / RAUW）
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L4_04_nested_ir_and_builder.cpp -o L4_04_nested_ir_and_builder && ./L4_04_nested_ir_and_builder
+
+#include <iostream>
+#include <map>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace toy_mlir {
+
+// 1. Location：源码位置（真实 MLIR 里几乎每次 builder.create<Op>(loc, ...) 都要传它）
+struct Location {
+  std::string file;
+  int line;
+  std::string str() const { return file + ":" + std::to_string(line); }
+};
+
+struct Operation;
+struct Block;
+struct Region;
+
+// 2. Value + Def-Use 链：每个值记录“谁定义了我”以及“哪些操作使用了我”
+struct ValueImpl {
+  unsigned id;
+  std::string type;
+  // Use 列表：记录 (使用者 Operation*, 第几个操作数槽位)
+  std::vector<std::pair<Operation *, std::size_t>> uses;
+};
+
+struct Value {
+  ValueImpl *impl = nullptr;
+  unsigned id() const { return impl->id; }
+  const std::string &type() const { return impl->type; }
+};
+
+// 3. Operation：既可以有 Operands（运行期 SSA 值）和 Attributes（编译期静态属性），
+//               还可以嵌套自己的 Regions（例如 func.func、scf.for、scf.if）！
+struct Operation {
+  std::string name;
+  Location loc;
+  std::vector<Value> operands;                  // 动态 SSA 输入
+  std::map<std::string, std::string> attrs;     // 编译期静态属性（如常量值、步长、函数名）
+  std::vector<Value> results;                   // 产生的 SSA 结果
+  std::vector<std::unique_ptr<Region>> regions; // 嵌套子区域！
+
+  Operation(std::string n, Location l) : name(std::move(n)), loc(std::move(l)) {}
+
+  // 添加一个操作数，并自动把自己登记到该 Value 的 Def-Use 链上
+  void addOperand(Value v) {
+    std::size_t slot = operands.size();
+    operands.push_back(v);
+    v.impl->uses.push_back({this, slot});
+  }
+
+  void setAttr(const std::string &key, const std::string &val) {
+    attrs[key] = val;
+  }
+
+  Region &addRegion();
+};
+
+// 4. Block：基本块，按顺序持有一串 Operation
+struct Block {
+  std::vector<std::unique_ptr<Operation>> ops;
+};
+
+// 5. Region：区域，持有若干 Block（最常见是 1 个 Block）
+struct Region {
+  std::vector<std::unique_ptr<Block>> blocks;
+
+  Block &addBlock() {
+    blocks.push_back(std::make_unique<Block>());
+    return *blocks.back();
+  }
+};
+
+inline Region &Operation::addRegion() {
+  regions.push_back(std::make_unique<Region>());
+  return *regions.back();
+}
+
+// 6. RAUW（replaceAllUsesWith）：顺着 Def-Use 链直接修改所有使用者，不需要全局扫描！
+void replaceAllUsesWith(Value oldVal, Value newVal) {
+  for (auto [userOp, slot] : oldVal.impl->uses) {
+    userOp->operands[slot] = newVal;
+    newVal.impl->uses.push_back({userOp, slot});
+  }
+  oldVal.impl->uses.clear();
+}
+
+// 7. 递归 walk：因为 Operation 可以嵌套 Region -> Block -> Operation，
+//    用 walk 可以自动走完任意深度的嵌套树！
+template <typename Func>
+void walk(Operation &op, Func &&fn) {
+  for (auto &region : op.regions) {
+    for (auto &block : region->blocks) {
+      for (auto &nestedOp : block->ops) {
+        walk(*nestedOp, fn);  // 后序遍历（先子后父），这也是 MLIR walk 默认顺序
+      }
+    }
+  }
+  fn(op);
+}
+
+// 8. OpBuilder：MLIR 的“组装工人”，维护插入点并负责创建 Operation
+class OpBuilder {
+  Block *insertBlock_ = nullptr;
+  std::vector<std::unique_ptr<ValueImpl>> valuePool_;
+  unsigned nextId_ = 0;
+
+ public:
+  void setInsertionPointToEnd(Block *blk) { insertBlock_ = blk; }
+
+  Operation *create(Location loc, std::string opName,
+                    const std::vector<Value> &operands = {},
+                    const std::vector<std::string> &resultTypes = {},
+                    const std::map<std::string, std::string> &attrs = {}) {
+    auto op = std::make_unique<Operation>(std::move(opName), std::move(loc));
+    for (Value v : operands) op->addOperand(v);
+    for (const auto &[k, v] : attrs) op->setAttr(k, v);
+    for (const std::string &ty : resultTypes) {
+      valuePool_.push_back(std::make_unique<ValueImpl>(ValueImpl{nextId_++, ty, {}}));
+      op->results.push_back(Value{valuePool_.back().get()});
+    }
+    Operation *raw = op.get();
+    if (insertBlock_) {
+      insertBlock_->ops.push_back(std::move(op));
+    }
+    return raw;
+  }
+};
+
+// 递归打印嵌套 IR
+void printOp(const Operation &op, int indent = 0) {
+  std::string pad(indent, ' ');
+  std::cout << pad;
+  if (!op.results.empty()) {
+    std::cout << "%" << op.results[0].id() << " = ";
+  }
+  std::cout << op.name;
+  if (!op.operands.empty()) {
+    std::cout << "(";
+    for (std::size_t i = 0; i < op.operands.size(); ++i) {
+      if (i > 0) std::cout << ", ";
+      std::cout << "%" << op.operands[i].id();
+    }
+    std::cout << ")";
+  }
+  if (!op.attrs.empty()) {
+    std::cout << " {";
+    bool first = true;
+    for (const auto &[k, v] : op.attrs) {
+      if (!first) std::cout << ", ";
+      std::cout << k << " = " << v;
+      first = false;
+    }
+    std::cout << "}";
+  }
+  if (!op.results.empty()) {
+    std::cout << " : " << op.results[0].type();
+  }
+  std::cout << "  // loc(" << op.loc.str() << ")";
+
+  if (op.regions.empty()) {
+    std::cout << "\n";
+    return;
+  }
+
+  std::cout << " {\n";
+  for (const auto &region : op.regions) {
+    for (const auto &block : region->blocks) {
+      for (const auto &nested : block->ops) {
+        printOp(*nested, indent + 2);
+      }
+    }
+  }
+  std::cout << pad << "}\n";
+}
+
+}  // namespace toy_mlir
+
+int main() {
+  using namespace toy_mlir;
+
+  OpBuilder builder;
+
+  // 顶层 Operation：func.func（在 MLIR 里，函数本身也是一个带 Region 的 Operation！）
+  Operation funcOp("func.func", {"demo.py", 1});
+  funcOp.setAttr("sym_name", "@loop_demo");
+  Block &funcBody = funcOp.addRegion().addBlock();
+
+  // 用 OpBuilder 在函数体末尾依次插入指令
+  builder.setInsertionPointToEnd(&funcBody);
+  Operation *c1 = builder.create({"demo.py", 2}, "arith.constant", {}, {"i32"},
+                                 {{"value", "1"}});
+  Operation *c2 = builder.create({"demo.py", 3}, "arith.constant", {}, {"i32"},
+                                 {{"value", "2"}});
+  Operation *c99 = builder.create({"demo.py", 4}, "arith.constant", {}, {"i32"},
+                                  {{"value", "99"}});
+
+  // 嵌套 Operation：scf.for（循环也是 Operation，内部再嵌一个 Region -> Block！）
+  Operation *forOp = builder.create({"demo.py", 5}, "scf.for", {}, {},
+                                    {{"lower", "0"}, {"upper", "4"}, {"step", "1"}});
+  Block &loopBody = forOp->addRegion().addBlock();
+
+  // 把 OpBuilder 的插入点切换到循环体内部
+  builder.setInsertionPointToEnd(&loopBody);
+  builder.create({"demo.py", 6}, "arith.addi",
+                 {c1->results[0], c2->results[0]}, {"i32"});
+
+  std::cout << "== 1. OpBuilder 构建出的嵌套 IR（注意 Attribute vs Operand 与 loc）==\n";
+  printOp(funcOp);
+
+  std::cout << "\n== 2. 递归 walk（后序遍历：自动深入 scf.for 内部，无需手写递归）==\n";
+  walk(funcOp, [](Operation &op) {
+    std::cout << "  visit: " << op.name << " @ " << op.loc.str() << "\n";
+  });
+
+  std::cout << "\n== 3. Def-Use 链 RAUW：把所有用到 %0 的地方 O(uses) 直接替换成 %2 ==\n";
+  std::cout << "  替换前 %0 的使用者数量 = " << c1->results[0].impl->uses.size()
+            << "\n";
+  replaceAllUsesWith(c1->results[0], c99->results[0]);
+  std::cout << "  替换后 %0 的使用者数量 = " << c1->results[0].impl->uses.size()
+            << "，%2 的使用者数量 = " << c99->results[0].impl->uses.size() << "\n";
+  printOp(funcOp);
+
+  return 0;
+}
+```
+
+## L5_01_progressive_lowering.cpp [#l5-01-progressive-lowering]
+
+**层级**：`L5` · L5_01_progressive_lowering.cpp —— L5 核心实战：迷你渐进式降级（Progressive Lowering）与 Dialect Conversion 引擎
+
+```bash title="单独编译运行"
+g++ -std=c++17 -O2 -Wall -Wextra labs/00-mlir-cpp/L5_01_progressive_lowering.cpp -o L5_01_progressive_lowering && ./L5_01_progressive_lowering
+```
+
+```cpp title="labs/00-mlir-cpp/L5_01_progressive_lowering.cpp"
+// L5_01_progressive_lowering.cpp —— L5 核心实战：迷你渐进式降级（Progressive Lowering）与 Dialect Conversion 引擎
+// 零依赖模拟 MLIR 降级四大件：
+//   1. ConversionTarget（Legal / Illegal / DynamicallyLegal 合法性声明）
+//   2. TypeConverter（跨层类型转换：vec<4xi32> -> memref<4xi32> -> !llvm.ptr）
+//   3. OpConversionPattern + OpAdaptor（从 adaptor 拿转换后的新类型操作数！）
+//   4. Partial / Full Conversion + builtin.unrealized_conversion_cast + reconcileUnrealizedCasts
+// 编译运行：g++ -std=c++17 -O2 -Wall -Wextra L5_01_progressive_lowering.cpp -o L5_01_progressive_lowering && ./L5_01_progressive_lowering
+
+#include <functional>
+#include <iostream>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace toy_lowering {
+
+enum class LogicalResult { Success, Failure };
+inline bool succeeded(LogicalResult r) { return r == LogicalResult::Success; }
+inline bool failed(LogicalResult r) { return r == LogicalResult::Failure; }
+
+struct Value {
+  std::string name;  // 如 "%0"
+  std::string type;  // 如 "vec<4xi32>" / "memref<4xi32>" / "!llvm.ptr"
+};
+
+struct Operation {
+  std::string dialect;  // 如 "high", "mid", "low", "func", "builtin"
+  std::string opName;   // 如 "const", "vec_add", "loop_add", "llvm_add", "return"
+  std::vector<Value> operands;
+  std::vector<Value> results;
+
+  std::string fullName() const { return dialect + "." + opName; }
+};
+
+using Block = std::vector<Operation>;
+
+void printBlock(const Block &block) {
+  for (const auto &op : block) {
+    std::cout << "  ";
+    if (!op.results.empty()) {
+      std::cout << op.results[0].name << " = ";
+    }
+    std::cout << op.fullName() << "(";
+    for (std::size_t i = 0; i < op.operands.size(); ++i) {
+      if (i > 0) std::cout << ", ";
+      std::cout << op.operands[i].name << " : " << op.operands[i].type;
+    }
+    std::cout << ")";
+    if (!op.results.empty()) {
+      std::cout << " -> " << op.results[0].type;
+    }
+    std::cout << "\n";
+  }
+}
+
+// ============================================================================
+// 1. TypeConverter：负责把旧方言类型映射成新方言类型
+// ============================================================================
+class TypeConverter {
+  std::map<std::string, std::string> rules_;
+
+ public:
+  void addConversion(std::string fromType, std::string toType) {
+    rules_[std::move(fromType)] = std::move(toType);
+  }
+
+  std::string convertType(const std::string &ty) const {
+    auto it = rules_.find(ty);
+    return (it != rules_.end()) ? it->second : ty;
+  }
+
+  bool isLegalType(const std::string &ty) const {
+    return rules_.find(ty) == rules_.end();
+  }
+};
+
+// ============================================================================
+// 2. ConversionTarget：声明哪些方言合法、哪些非法、哪些按条件动态合法
+// ============================================================================
+class ConversionTarget {
+  std::set<std::string> legalDialects_;
+  std::set<std::string> illegalDialects_;
+  std::map<std::string, std::function<bool(const Operation &)>> dynamicLegality_;
+
+ public:
+  void addLegalDialect(std::string d) { legalDialects_.insert(std::move(d)); }
+  void addIllegalDialect(std::string d) { illegalDialects_.insert(std::move(d)); }
+  void addDynamicallyLegalOp(std::string fullOpName,
+                             std::function<bool(const Operation &)> pred) {
+    dynamicLegality_[std::move(fullOpName)] = std::move(pred);
+  }
+
+  bool isLegal(const Operation &op) const {
+    // 胶水转换操作在局部降级期间允许暂时存在
+    if (op.fullName() == "builtin.unrealized_conversion_cast") return true;
+    auto dynIt = dynamicLegality_.find(op.fullName());
+    if (dynIt != dynamicLegality_.end()) {
+      return dynIt->second(op);
+    }
+    if (illegalDialects_.count(op.dialect)) return false;
+    if (legalDialects_.count(op.dialect)) return true;
+    return false;
+  }
+};
+
+// ============================================================================
+// 3. OpAdaptor & OpConversionPattern：
+//    关键设计：matchAndRewrite 收到的是 adaptor（已转换好类型的新操作数），
+//    而不是直接去读旧 op.operands！
+// ============================================================================
+struct OpAdaptor {
+  std::vector<Value> convertedOperands;
+  const std::vector<Value> &getOperands() const { return convertedOperands; }
+};
+
+class ConversionRewriter {
+  Block &outBlock_;
+  int &castCounter_;
+
+ public:
+  ConversionRewriter(Block &out, int &counter)
+      : outBlock_(out), castCounter_(counter) {}
+
+  void emitOp(Operation op) { outBlock_.push_back(std::move(op)); }
+
+  // 当新旧方言混用、类型暂时衔接不上时，自动插一个 unrealized_conversion_cast 胶水
+  Value materializeCast(const Value &input, const std::string &targetType) {
+    Value out{"%cast" + std::to_string(castCounter_++), targetType};
+    outBlock_.push_back(
+        Operation{"builtin", "unrealized_conversion_cast", {input}, {out}});
+    return out;
+  }
+};
+
+struct OpConversionPattern {
+  virtual ~OpConversionPattern() = default;
+  virtual std::string targetOpName() const = 0;
+  virtual LogicalResult matchAndRewrite(const Operation &op,
+                                        const OpAdaptor &adaptor,
+                                        const TypeConverter &converter,
+                                        ConversionRewriter &rewriter) const = 0;
+};
+
+// 通用一对一降级模板：演示 L1 模板 + L4 OpConversionPattern 的结合！
+struct SimpleOpLowering : OpConversionPattern {
+  std::string fromFullName;
+  std::string toDialect;
+  std::string toOpName;
+
+  SimpleOpLowering(std::string from, std::string d, std::string n)
+      : fromFullName(std::move(from)),
+        toDialect(std::move(d)),
+        toOpName(std::move(n)) {}
+
+  std::string targetOpName() const override { return fromFullName; }
+
+  LogicalResult matchAndRewrite(const Operation &op, const OpAdaptor &adaptor,
+                                const TypeConverter &converter,
+                                ConversionRewriter &rewriter) const override {
+    std::vector<Value> newResults;
+    for (const auto &r : op.results) {
+      newResults.push_back({r.name, converter.convertType(r.type)});
+    }
+    // 核心：用 adaptor.getOperands()（类型已转换），而不是旧的 op.operands！
+    rewriter.emitOp(
+        Operation{toDialect, toOpName, adaptor.getOperands(), newResults});
+    return LogicalResult::Success;
+  }
+};
+
+// ============================================================================
+// 4. 驱动器：applyConversion（支持 Partial / Full 两种模式）
+// ============================================================================
+LogicalResult applyConversion(
+    Block &block, const ConversionTarget &target, const TypeConverter &converter,
+    const std::vector<std::unique_ptr<OpConversionPattern>> &patterns,
+    bool fullConversion, int &globalCastId) {
+  Block nextBlock;
+  ConversionRewriter rewriter(nextBlock, globalCastId);
+
+  // 记录每个 SSA 值经过本趟转换后变成的新 Value（含新类型）
+  std::map<std::string, Value> valueMapping;
+
+  for (const auto &op : block) {
+    if (target.isLegal(op)) {
+      // 合法操作保留；但若它的输入已经被上游降级成新类型，
+      // 局部降级（Partial）会自动插入 unrealized_conversion_cast 胶水！
+      Operation kept = op;
+      for (auto &operand : kept.operands) {
+        auto it = valueMapping.find(operand.name);
+        if (it != valueMapping.end() && it->second.type != operand.type) {
+          operand = rewriter.materializeCast(it->second, operand.type);
+        }
+      }
+      nextBlock.push_back(std::move(kept));
+      continue;
+    }
+
+    // 非法操作：先为它准备 OpAdaptor（把输入转换成新类型，需要时插胶水）
+    OpAdaptor adaptor;
+    for (const auto &operand : op.operands) {
+      Value cur = operand;
+      auto it = valueMapping.find(operand.name);
+      if (it != valueMapping.end()) cur = it->second;
+
+      std::string desiredTy = converter.convertType(cur.type);
+      if (cur.type != desiredTy) {
+        cur = rewriter.materializeCast(cur, desiredTy);
+      }
+      adaptor.convertedOperands.push_back(cur);
+    }
+
+    bool rewritten = false;
+    for (const auto &pat : patterns) {
+      if (pat->targetOpName() == op.fullName() &&
+          succeeded(pat->matchAndRewrite(op, adaptor, converter, rewriter))) {
+        rewritten = true;
+        if (!op.results.empty()) {
+          const auto &emitted = nextBlock.back();
+          if (!emitted.results.empty()) {
+            valueMapping[op.results[0].name] = emitted.results[0];
+          }
+        }
+        break;
+      }
+    }
+
+    if (!rewritten) {
+      if (fullConversion) {
+        std::cout << "  [转换失败] FullConversion 发现无法降级的非法操作: "
+                  << op.fullName() << "\n";
+        return LogicalResult::Failure;
+      }
+      nextBlock.push_back(op);
+    }
+  }
+
+  block = std::move(nextBlock);
+  return LogicalResult::Success;
+}
+
+// ============================================================================
+// 5. 模拟 --reconcile-unrealized-casts：
+//    追踪整条 cast 链，如果绕了一圈又回到原始类型（如 !llvm.ptr -> memref -> vec -> !llvm.ptr），
+//    直接绕过整条链复用源值，并删除所有不再被使用的死胶水 cast！
+// ============================================================================
+int reconcileUnrealizedCasts(Block &block) {
+  // 1. 记录每个 cast 输出 -> 它的输入 Value
+  std::map<std::string, Value> castSource;
+  for (const auto &op : block) {
+    if (op.fullName() == "builtin.unrealized_conversion_cast") {
+      castSource[op.results[0].name] = op.operands[0];
+    }
+  }
+
+  // 2. 沿链回溯：如果某个 cast 的最终源值与自己类型完全一致，则可以直接跳过整条链
+  std::map<std::string, Value> shortcut;
+  for (const auto &op : block) {
+    if (op.fullName() != "builtin.unrealized_conversion_cast") continue;
+    const Value &out = op.results[0];
+    Value cur = op.operands[0];
+    while (castSource.count(cur.name)) {
+      cur = castSource[cur.name];
+    }
+    if (cur.type == out.type) {
+      shortcut[out.name] = cur;
+    }
+  }
+
+  // 3. 把非 cast 操作里用到可抵消 cast 的地方直接改成源值
+  for (auto &op : block) {
+    if (op.fullName() == "builtin.unrealized_conversion_cast") continue;
+    for (auto &operand : op.operands) {
+      auto it = shortcut.find(operand.name);
+      if (it != shortcut.end()) {
+        operand = it->second;
+      }
+    }
+  }
+
+  // 4. 反复清理没有任何非死操作使用的 unrealized_conversion_cast（死代码消除）
+  int removed = 0;
+  bool changed = true;
+  while (changed) {
+    changed = false;
+    std::set<std::string> usedNames;
+    for (const auto &op : block) {
+      for (const auto &operand : op.operands) usedNames.insert(operand.name);
+    }
+    Block next;
+    for (auto &op : block) {
+      if (op.fullName() == "builtin.unrealized_conversion_cast" &&
+          !usedNames.count(op.results[0].name)) {
+        ++removed;
+        changed = true;
+        continue;
+      }
+      next.push_back(std::move(op));
+    }
+    block = std::move(next);
+  }
+  return removed;
+}
+
+}  // namespace toy_lowering
+
+int main() {
+  using namespace toy_lowering;
+
+  int globalCastId = 0;
+
+  // 初始高层 IR：全部在 high 方言，类型为 vec<4xi32>
+  Block ir = {
+      {"high", "const", {}, {{"%0", "vec<4xi32>"}}},
+      {"high", "const", {}, {{"%1", "vec<4xi32>"}}},
+      {"high", "vec_add", {{"%0", "vec<4xi32>"}, {"%1", "vec<4xi32>"}}, {{"%2", "vec<4xi32>"}}},
+      {"func", "return", {{"%2", "vec<4xi32>"}}, {}},
+  };
+
+  std::cout << "== 0. 初始高层 IR（high 方言，操作 vec<4xi32>）==\n";
+  printBlock(ir);
+
+  // --------------------------------------------------------------------------
+  // 第 1 趟：Partial Conversion（high -> mid；func.return 暂时保持 vec<4xi32>）
+  // 观察框架自动在 mid 和 func.return 之间插入 1 个 unrealized_conversion_cast 胶水！
+  // --------------------------------------------------------------------------
+  TypeConverter stage1Conv;
+  stage1Conv.addConversion("vec<4xi32>", "memref<4xi32>");
+
+  ConversionTarget stage1Target;
+  stage1Target.addIllegalDialect("high");
+  stage1Target.addLegalDialect("mid");
+  stage1Target.addLegalDialect("func");  // 第 1 趟暂时保留 func.return 原样
+
+  std::vector<std::unique_ptr<OpConversionPattern>> stage1Patterns;
+  stage1Patterns.push_back(
+      std::make_unique<SimpleOpLowering>("high.const", "mid", "alloc_const"));
+  stage1Patterns.push_back(
+      std::make_unique<SimpleOpLowering>("high.vec_add", "mid", "loop_add"));
+
+  applyConversion(ir, stage1Target, stage1Conv, stage1Patterns,
+                  /*full=*/false, globalCastId);
+  std::cout << "\n== 1. 第 1 趟局部降级后（high -> mid；自动插入胶水 cast 衔接 func.return）==\n";
+  printBlock(ir);
+
+  // --------------------------------------------------------------------------
+  // 第 2 趟：Full Conversion（mid -> low + 动态合法性驱动 func.return 降级到 !llvm.ptr）
+  // --------------------------------------------------------------------------
+  TypeConverter stage2Conv;
+  stage2Conv.addConversion("vec<4xi32>", "!llvm.ptr");
+  stage2Conv.addConversion("memref<4xi32>", "!llvm.ptr");
+
+  ConversionTarget stage2Target;
+  stage2Target.addIllegalDialect("mid");
+  stage2Target.addLegalDialect("low");
+  // DynamicallyLegal：func.return 只有当所有操作数类型合法（已是 !llvm.ptr）时才合法！
+  stage2Target.addDynamicallyLegalOp("func.return", [&](const Operation &op) {
+    for (const auto &v : op.operands) {
+      if (!stage2Conv.isLegalType(v.type)) return false;
+    }
+    return true;
+  });
+
+  std::vector<std::unique_ptr<OpConversionPattern>> stage2Patterns;
+  stage2Patterns.push_back(
+      std::make_unique<SimpleOpLowering>("mid.alloc_const", "low", "llvm_const"));
+  stage2Patterns.push_back(
+      std::make_unique<SimpleOpLowering>("mid.loop_add", "low", "llvm_add"));
+  stage2Patterns.push_back(
+      std::make_unique<SimpleOpLowering>("func.return", "func", "return"));
+
+  applyConversion(ir, stage2Target, stage2Conv, stage2Patterns,
+                  /*full=*/true, globalCastId);
+  std::cout << "\n== 2. 第 2 趟全量降级后（mid -> low；出现可首尾抵消的胶水 cast 链）==\n";
+  printBlock(ir);
+
+  // --------------------------------------------------------------------------
+  // 第 3 步：--reconcile-unrealized-casts 撕掉所有互逆胶水，得到纯净底层 IR！
+  // --------------------------------------------------------------------------
+  int removed = reconcileUnrealizedCasts(ir);
+  std::cout << "\n== 3. 运行 reconcile-unrealized-casts 后（成功消除 "
+            << removed << " 个胶水 cast！）==\n";
+  printBlock(ir);
+
+  // --------------------------------------------------------------------------
+  // 第 4 步（反例演示）：漏写降级 Pattern 时，FullConversion 严格拦截报错！
+  // --------------------------------------------------------------------------
+  std::cout << "\n== 4. 反例：故意漏写降级规则时，FullConversion 自动拦截 ==\n";
+  Block badIR = {
+      {"high", "unknown_op", {{"%x", "vec<4xi32>"}}, {{"%y", "vec<4xi32>"}}},
+  };
+  auto res = applyConversion(badIR, stage1Target, stage1Conv, stage1Patterns,
+                             /*full=*/true, globalCastId);
+  std::cout << "  applyFullConversion 结果: "
+            << (failed(res) ? "Failure (成功拦住漏降级的非法操作!)" : "Success")
+            << "\n";
+
+  return 0;
+}
+```
+
+## ops.td [#ops-td]
+
+**层级**：`L4` · ops.td —— L4.5：TableGen (ODS) 示例（注意使用半角美元符 $）
+
+```llvm title="labs/00-mlir-cpp/ops.td"
+// ops.td —— L4.5：TableGen (ODS) 示例（注意使用半角美元符 $）
+// 在安装有 mlir-tblgen 的环境下可运行：
+//   mlir-tblgen -gen-op-decls ops.td -I <mlir-include-dir> -o Ops.h.inc
+//   mlir-tblgen -gen-op-defs  ops.td -I <mlir-include-dir> -o Ops.cpp.inc
+
+include "mlir/IR/OpBase.td"
+
+def My_Dialect : Dialect {
+  let name = "my";
+  let cppNamespace = "::my";
+}
+
+class My_Op<string mnemonic, list<Trait> traits = []>
+    : Op<My_Dialect, mnemonic, traits>;
+
+def My_AddOp : My_Op<"add", []> {
+  let summary = "add two integers";
+  let arguments = (ins I32:$lhs, I32:$rhs);
+  let results = (outs I32:$result);
+}
+
+def My_ConstantOp : My_Op<"constant", []> {
+  let summary = "integer constant";
+  let arguments = (ins I32Attr:$value);
+  let results = (outs I32:$result);
+}
+```

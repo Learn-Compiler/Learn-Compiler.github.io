@@ -1,0 +1,415 @@
+import React from 'react';
+
+function DiagramFrame({
+  title,
+  children,
+}: {
+  title: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <figure className="my-6 rounded-xl border border-fd-border bg-fd-card p-4 overflow-x-auto not-prose">
+      <div className="mb-3 text-xs font-semibold tracking-wide text-fd-muted-foreground">
+        {title}
+      </div>
+      {children}
+    </figure>
+  );
+}
+
+export function LearningRoadmapDiagram() {
+  const nodes = [
+    { code: 'L0', title: '名词扫盲', sub: '先读一遍', color: '#64748b' },
+    { code: 'L1', title: '语言基础', sub: '必会 · 8例', color: '#ea580c' },
+    { code: 'L2', title: '现代惯用法', sub: '读懂即可 · 2例', color: '#2563eb' },
+    { code: 'L3', title: 'LLVM 工具库', sub: '高频查表 · 1例', color: '#16a34a' },
+    { code: 'L4', title: 'MLIR 设计', sub: '核心重点 · 4例', color: '#9333ea' },
+    { code: 'L5', title: '渐进式降级', sub: '核心重点 · 实战', color: '#dc2626' },
+  ];
+  return (
+    <DiagramFrame title="MLIR × C++ 基础课程学习路线（L0 ~ L5）">
+      <svg
+        viewBox="0 0 860 112"
+        className="w-full min-w-[680px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker
+            id="lc-arr-road"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        {nodes.map((n, i) => {
+          const x = 10 + i * 142;
+          return (
+            <g key={n.code}>
+              <rect
+                x={x}
+                y={14}
+                width={122}
+                height={84}
+                rx={12}
+                className="fill-fd-secondary"
+                stroke={n.color}
+                strokeWidth={2}
+              />
+              <text
+                x={x + 61}
+                y={38}
+                textAnchor="middle"
+                fontSize={13}
+                fontWeight={800}
+                fill={n.color}
+                fontFamily="monospace"
+              >
+                {n.code}
+              </text>
+              <text
+                x={x + 61}
+                y={60}
+                textAnchor="middle"
+                fontSize={13}
+                fontWeight={700}
+                className="fill-fd-foreground"
+              >
+                {n.title}
+              </text>
+              <text
+                x={x + 61}
+                y={80}
+                textAnchor="middle"
+                fontSize={10.5}
+                className="fill-fd-muted-foreground"
+              >
+                {n.sub}
+              </text>
+              {i < nodes.length - 1 && (
+                <line
+                  x1={x + 124}
+                  y1={56}
+                  x2={x + 139}
+                  y2={56}
+                  className="stroke-fd-muted-foreground"
+                  strokeWidth={2}
+                  markerEnd="url(#lc-arr-road)"
+                />
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function NestedIrDiagram() {
+  return (
+    <DiagramFrame title="MLIR 五层嵌套 IR 结构：Operation → Region → Block → Operation">
+      <svg
+        viewBox="0 0 760 286"
+        className="w-full min-w-[600px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <rect
+          x={12}
+          y={10}
+          width={736}
+          height={266}
+          rx={14}
+          className="fill-fd-secondary"
+          stroke="#ea580c"
+          strokeWidth={2}
+        />
+        <text x={28} y={34} fontSize={13} fontWeight={800} fill="#ea580c">
+          ModuleOp（顶层也是 Operation）→ Region → Block
+        </text>
+        <rect
+          x={32}
+          y={48}
+          width={696}
+          height={212}
+          rx={12}
+          className="fill-fd-card"
+          stroke="#2563eb"
+          strokeWidth={1.8}
+        />
+        <text x={48} y={72} fontSize={13} fontWeight={700} fill="#2563eb">
+          func.func {'{sym_name = @loop_demo}'}（Operation）→ Region → Block
+        </text>
+        <rect
+          x={52}
+          y={88}
+          width={656}
+          height={36}
+          rx={8}
+          className="fill-fd-secondary stroke-fd-border"
+          strokeWidth={1.3}
+        />
+        <text
+          x={68}
+          y={111}
+          fontSize={12.5}
+          fontFamily="monospace"
+          className="fill-fd-foreground"
+        >
+          %0 = arith.constant {'{value = 1}'} : i32 // Attribute (静态常量) + Location
+        </text>
+        <rect
+          x={52}
+          y={136}
+          width={656}
+          height={108}
+          rx={10}
+          className="fill-fd-secondary"
+          stroke="#9333ea"
+          strokeWidth={1.8}
+        />
+        <text x={68} y={160} fontSize={13} fontWeight={700} fill="#9333ea">
+          scf.for {'{lower = 0, upper = 4, step = 1}'}（嵌套 Operation）→ Region → Block
+        </text>
+        <rect
+          x={74}
+          y={176}
+          width={612}
+          height={50}
+          rx={8}
+          className="fill-fd-card"
+          stroke="#16a34a"
+          strokeWidth={1.6}
+        />
+        <text
+          x={90}
+          y={200}
+          fontSize={12.5}
+          fontFamily="monospace"
+          className="fill-fd-foreground"
+        >
+          %3 = arith.addi(%0, %1) : i32 // Operands (动态 SSA Value)
+        </text>
+        <text x={90} y={218} fontSize={11} className="fill-fd-muted-foreground">
+          每一层都是 Operation → Region → Block → Operation，因此必须用递归 walk() 遍历。
+        </text>
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function ValueHierarchyDiagram() {
+  return (
+    <DiagramFrame title="Value 通用句柄与细分视图">
+      <svg
+        viewBox="0 0 640 166"
+        className="w-full min-w-[500px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker
+            id="lc-arr-val"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        <rect
+          x={175}
+          y={10}
+          width={290}
+          height={52}
+          rx={10}
+          className="fill-fd-secondary"
+          stroke="#ea580c"
+          strokeWidth={2}
+        />
+        <text
+          x={320}
+          y={33}
+          textAnchor="middle"
+          fontSize={14}
+          fontWeight={800}
+          fill="#ea580c"
+          fontFamily="monospace"
+        >
+          Value
+        </text>
+        <text
+          x={320}
+          y={51}
+          textAnchor="middle"
+          fontSize={11.5}
+          className="fill-fd-muted-foreground"
+        >
+          通用值句柄（按值传递，单指针极轻量）
+        </text>
+        <line
+          x1={255}
+          y1={62}
+          x2={165}
+          y2={100}
+          className="stroke-fd-muted-foreground"
+          strokeWidth={2}
+          markerEnd="url(#lc-arr-val)"
+        />
+        <line
+          x1={385}
+          y1={62}
+          x2={475}
+          y2={100}
+          className="stroke-fd-muted-foreground"
+          strokeWidth={2}
+          markerEnd="url(#lc-arr-val)"
+        />
+        <rect
+          x={24}
+          y={102}
+          width={268}
+          height={52}
+          rx={10}
+          className="fill-fd-card"
+          stroke="#2563eb"
+          strokeWidth={1.8}
+        />
+        <text
+          x={158}
+          y={125}
+          textAnchor="middle"
+          fontSize={13.5}
+          fontWeight={700}
+          fill="#2563eb"
+          fontFamily="monospace"
+        >
+          OpResult
+        </text>
+        <text
+          x={158}
+          y={143}
+          textAnchor="middle"
+          fontSize={11.5}
+          className="fill-fd-muted-foreground"
+        >
+          某个 Operation 产生的结果（如 %2）
+        </text>
+        <rect
+          x={348}
+          y={102}
+          width={268}
+          height={52}
+          rx={10}
+          className="fill-fd-card"
+          stroke="#16a34a"
+          strokeWidth={1.8}
+        />
+        <text
+          x={482}
+          y={125}
+          textAnchor="middle"
+          fontSize={13.5}
+          fontWeight={700}
+          fill="#16a34a"
+          fontFamily="monospace"
+        >
+          BlockArgument
+        </text>
+        <text
+          x={482}
+          y={143}
+          textAnchor="middle"
+          fontSize={11.5}
+          className="fill-fd-muted-foreground"
+        >
+          函数或基本块的输入参数（如 %0, %1）
+        </text>
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function LoweringPipelineDiagram() {
+  const layers = [
+    ['1. 高层算子层', 'TOSA / StableHLO / Linalg on Tensor', '算子融合、循环分块 (Tiling)、布局变换', '#9333ea'],
+    ['2. 内存化层', 'Bufferization（tensor → memref）', '显式内存分配、缓冲区复用、消除多余拷贝', '#2563eb'],
+    ['3. 结构化循环 + 向量层', 'SCF (for/if) + Vector + Arith', '循环展开、SIMD 向量化、常量折叠', '#0891b2'],
+    ['4. 控制流图层', 'CF (cf.br / cf.cond_br) + Arith', '把结构化循环拆成底层基本块跳转', '#16a34a'],
+    ['5. LLVM 方言层', 'llvm.*（!llvm.ptr, i64）', '对齐 LLVM 类型系统 + reconcile 撕掉胶水 cast', '#ca8a04'],
+    ['6. LLVM IR → 机器码', '.ll → JIT / 目标硬件后端', '指令选择、寄存器分配、指令调度执行', '#dc2626'],
+  ];
+  return (
+    <DiagramFrame title="MLIR 六层渐进式降级（Progressive Lowering）阶梯">
+      <svg
+        viewBox="0 0 760 404"
+        className="w-full min-w-[600px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker
+            id="lc-arr-low"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        {layers.map(([lvl, dialects, opt, color], i) => {
+          const y = 10 + i * 65;
+          return (
+            <g key={lvl}>
+              <rect
+                x={20}
+                y={y}
+                width={720}
+                height={48}
+                rx={10}
+                className="fill-fd-secondary"
+                stroke={color}
+                strokeWidth={1.8}
+              />
+              <rect x={20} y={y} width={8} height={48} rx={4} fill={color} />
+              <text x={42} y={y + 21} fontSize={13} fontWeight={800} fill={color}>
+                {lvl}
+              </text>
+              <text
+                x={205}
+                y={y + 21}
+                fontSize={12.5}
+                fontWeight={700}
+                fontFamily="monospace"
+                className="fill-fd-foreground"
+              >
+                {dialects}
+              </text>
+              <text x={42} y={y + 39} fontSize={11.5} className="fill-fd-muted-foreground">
+                {opt}
+              </text>
+              {i < layers.length - 1 && (
+                <line
+                  x1={380}
+                  y1={y + 48}
+                  x2={380}
+                  y2={y + 63}
+                  className="stroke-fd-muted-foreground"
+                  strokeWidth={2}
+                  markerEnd="url(#lc-arr-low)"
+                />
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </DiagramFrame>
+  );
+}

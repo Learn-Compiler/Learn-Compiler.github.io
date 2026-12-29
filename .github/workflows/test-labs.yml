@@ -1,0 +1,21 @@
+name: Verify C++ Labs
+
+on:
+  push:
+    branches: ["main"]
+    paths:
+      - "labs/**"
+      - ".github/workflows/test-labs.yml"
+  pull_request:
+    paths:
+      - "labs/**"
+
+jobs:
+  test-mlir-cpp-labs:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile and run all 16 C++17 examples
+        run: make -C labs/00-mlir-cpp run

@@ -1,0 +1,98 @@
+---
+title: "05 AIC/AIV 异构调度与最小 tsync"
+description: "还原昇腾达芬奇架构的双核分工：自动把矩阵乘映射到 AIC、向量算子映射到 AIV，仅在跨核边界插入同步。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+在华为昇腾 NPU 上，**AIC（Cube 矩阵核心）** 和 **AIV（Vector 向量核心）** 是异构的独立执行引擎。  
+- 如果**漏插同步**：AIV 会在 AIC 算完矩阵乘之前就读走脏数据，导致数值错误；
+- 如果**乱插全局同步**（每个算子后都插 Barrier）：会打断流水线、严重拖垮性能！
+
+这一课编写 **`--pypto-core-schedule`**：根据 `pypto` 方言的高层语义，自动标注核心并插入**最少的 `pypto.tsync`**！
+
+---
+
+## 2. 核心概念与直觉
+
+规则非常清晰：
+1. `pypto.tmatmul` → `core = "aic"`（Cube 单元）；
+2. `pypto.tadd`、`pypto.trelu` → `core = "aiv"`（Vector 单元）；
+3. 检查每个计算算子的所有操作数来源：
+   - 如果 `defCore != myCore`（如 `tadd` 消费 `tmatmul` 的结果，`aic → aiv`），就在当前算子前插入 `pypto.tsync`；
+   - 如果 `defCore == myCore`（如 `trelu` 消费 `tadd` 的结果，都是 `aiv`），**不插任何同步**！
+
+---
+
+## 3. 最小可运行代码
+
+`lib/PyPTO/CoreSchedulePass.cpp` 核心片段：
+
+```cpp
+for (Operation *op : ops) {
+  StringRef myCore = getCore(op);
+  if (myCore.empty()) continue;
+  for (Value v : op->getOperands()) {
+    StringRef defCore = getCore(v.getDefiningOp());
+    if (!defCore.empty() && defCore != myCore) {
+      builder.setInsertionPoint(op);
+      builder.create<TSyncOp>(
+          op->getLoc(), builder.getStringAttr(defCore),
+          builder.getStringAttr(myCore),
+          builder.getI64IntegerAttr(syncCount++));
+      break;
+    }
+  }
+}
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+融合前 vs 融合后的调度报告对比：
+
+```text
+# 未融合基线（01_pypto_raw.mlir）
+[pypto-core-schedule] @linear_relu: AIC=1, AIV=2, tsync=0, GM=1.793000e+03 KiB (R=1.025000e+03, W=7.680000e+02), FLOPs=3.368550e+01M, AI=1.834690e+01 FLOPs/Byte
+
+# 融合后（02_fused.mlir -> 03_scheduled.mlir）
+[pypto-core-schedule] @linear_relu: AIC=1, AIV=2, tsync=1, GM=7.690000e+02 KiB (R=5.130000e+02, W=2.560000e+02), FLOPs=3.368550e+01M, AI=4.277763e+01 FLOPs/Byte
+```
+
+看看生成的 `03_scheduled.mlir`——**精准只有 1 条 `pypto.tsync`**：
+
+```llvm
+%2 = pypto.tmatmul %0, %1 {core = "aic"} : (<256x256xf32, "l1">, <256x256xf32, "l1">) -> <256x256xf32, "ub">
+%3 = pypto.tload %arg2 {tile_m = 64 : i64, tile_n = 64 : i64} : memref<1x256xf32> -> <1x256xf32, "ub">
+pypto.tsync {event_id = 0 : i64, from_core = "aic", to_core = "aiv"}
+%4 = pypto.tadd %2, %3 {core = "aiv"} : (<256x256xf32, "ub">, <1x256xf32, "ub">) -> <256x256xf32, "ub">
+%5 = pypto.trelu %4 {core = "aiv"} : <256x256xf32, "ub"> -> <256x256xf32, "ub">
+```
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1：为什么未融合版显示 `tsync=0`？** 因为未融合版的 `tadd` 输入来自 `tload %tmp_mm`（`getCore(tload)` 为空），实际上是靠 **“整个算子写回 GM 后再启动下一个 Kernel”** 的隐式 Kernel 级同步，开销比片上 `tsync` 大得多！
+- **坑 2：一个算子若有两个不同核的输入**：代码在检测到第一个跨核依赖后就 `break` 插入 1 个同步（真实硬件中需为每条跨核生产者各分配独立 `event_id`，对应 Ascend 的 `set_flag`/`wait_flag`）。
+- **参考生态**：昇腾 CANN `pto-isa` 与 Ascend C 中的 `PipeBarrier` / `SetFlag` / `WaitFlag` 同步模型。
+
+---
+
+## 6. 动手练习
+
+1. 如果我们在 `trelu` 后面再接一个 `tmatmul`（比如 2 层 MLP），此时 `CoreSchedulePass` 一共会插入几条 `tsync`？它们的 `from_core` / `to_core` 分别是什么？
+2. 为什么连续的 `tadd` → `trelu` 之间不需要 `tsync`？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：一共会插入 **2 条** `pypto.tsync`：
+  1. `tmatmul1 (aic) → tadd1 (aiv)`：`{event_id = 0, from_core = "aic", to_core = "aiv"}`；
+  2. `trelu1 (aiv) → tmatmul2 (aic)`：`{event_id = 1, from_core = "aiv", to_core = "aic"}`；
+  而 `tadd1 → trelu1` 都在 `aiv` 上执行，不插入多余同步。
+- **练习 2**：因为 `tadd` 和 `trelu` 都调度到同一个 `aiv`（Vector）核内按顺序执行，片上数据直接在同一个 Vector 流水/UB 中前后传递，没有跨核竞态风险；避免多余的同步可以直接减少硬件流水线气泡（Bubble）。
+
+</Accordion>
+</Accordions>

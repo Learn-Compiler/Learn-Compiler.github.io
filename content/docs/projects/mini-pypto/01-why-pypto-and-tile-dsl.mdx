@@ -1,0 +1,78 @@
+---
+title: "01 为什么需要 PyPTO 与 Tile DSL？"
+description: "从访存墙、Roofline 与昇腾 AIC/AIV 架构出发，彻底理解 Tile 级 MLIR DSL 为什么快。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+现代 AI 芯片（包括华为昇腾 NPU）的**算力增长远远快于显存带宽（HBM/GM）增长**。  
+如果你直接按 PyTorch eager 逐个算子跑 `MatMul → Bias → ReLU`：
+- 算力单元（Cube/Vector）大量时间都在**干等数据从显存搬回来**；
+- 传统手写 Ascend C / CUDA 虽然快，但开发者要手工管理 UB/L1 地址、DMA 同步和双缓冲，周期动辄数周。
+
+华为 **PyPTO（Parallel Tensor/Tile Operation）** 用 **“Python Tile DSL + MLIR 多层优化”** 把**高性能**和**低开发门槛**合二为一。
+
+---
+
+## 2. 核心概念与直觉
+
+为什么 **Tile 抽象 + MLIR** 天生适合性能优化？三个根本原因：
+
+1. **算术强度（Arithmetic Intensity = FLOPs / Byte）**：
+   - 在 `256×256` 的 `ReLU(A @ B + Bias)` 中，总计算量固定为 `33.69M FLOPs`；
+   - **未融合**需要反复把中间结果写回 GM 再读回来（总访存 `1,793 KiB`），算术强度只有 **`18.35 FLOPs/Byte`**；
+   - **Tile 融合**让中间结果死死留在片上 UB/L1，总访存骤降至 `769 KiB`，算术强度飙升到 **`42.78 FLOPs/Byte`**！
+2. **显式异构硬件语义（AIC vs AIV）**：
+   - 在昇腾达芬奇架构里，**AIC（Cube 单元）** 擅长高密度矩阵乘（`tmatmul`），**AIV（Vector 单元）** 擅长逐元素运算（`tadd`、`trelu`、`softmax`）；
+   - 普通 C/LLVM IR 丢掉了“这是矩阵乘还是逐元素加”的语义，而 **`pypto` 方言把语义和存储空间直接编码进类型与 Op**，Pass 一眼就能做最优分工。
+3. **分块与流水线（Tiling & Double Buffer）**：
+   - 切出能塞进片上缓存（如 `64×64` f32 = `16 KiB`）的 Tile，编译器就能自动插入 **Ping-Pong 双缓冲**，让下一块的 DMA 搬运和当前块的计算**并行重叠**！
+
+---
+
+## 3. 本项目对比实验设计
+
+我们将在后续 6 课中亲手把同一份 `C = ReLU(A @ B + Bias)` 编成两套可运行的二进制：
+
+- **基线 `lib_unfused.so`**：逐算子分配/读写 `256×256` GM 临时缓冲，标准 `i-j-k` 循环；
+- **优化 `lib_pypto_fused.so`**：经 `--pypto-fusion` + `--pypto-core-schedule` + `--pypto-double-buffer` + `--pypto-to-standard`，只分配 **1 块 `64×64`（`16 KiB`）片上 Tile 缓冲**，按 `i-k-j` 顺序就地完成 `matmul → bias → relu → store`！
+
+---
+
+## 4. 真实数据预览（将在第 07 课亲手复现）
+
+```text
+=== mini-pypto 端到端精度与性能对比 (256x256 f32, tile=64x64) ===
+  [Unfused] max_abs_err = 4.196e-05 | avg = 8.997 ms | GM = 1793 KiB | AI = 18.35 FLOPs/B
+  [Fused]   max_abs_err = 4.196e-05 | avg = 0.735 ms | GM = 769 KiB | AI = 42.78 FLOPs/B
+  GM 流量降幅 : 57.1% (1793 KiB -> 769 KiB)
+  CPU 实测加速比: 12.24x  (iters=15, clang++-19 -O2)
+  Result: PASS
+```
+
+---
+
+## 5. 常见坑 & 上游概念落点
+
+- **误区 1：以为“换了 DSL 就一定更快”**：DSL 本身只是表达工具，真正带来加速的是它保留的高层 **Tile 形状、存储空间与算子依赖**，让 MLIR Pass 能放心做融合、分块与双缓冲。
+- **误区 2：以为所有算子都能融合进同一个 Cube 核心**：矩阵乘和激活函数在硬件上分别属于 AIC 与 AIV，需要显式同步 token（`tsync`）衔接流水线。
+- **参考生态**：`cann/pypto`、`cann/pto-isa`、`PTOAS`（`pto` MLIR dialect）。
+
+---
+
+## 6. 动手练习
+
+1. 如果把矩阵规模从 `256×256` 放大到 `512×512`（float32），未融合与融合两版的 **GM 流量** 分别是多少 KiB？降幅百分比是否还是 `57.1%`？
+2. 为什么 **算术强度（AI）** 越高，程序越不容易被显存带宽卡脖子？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：单个 `512×512` float32 矩阵占 `512 × 512 × 4 = 1,048,576 B = 1,024 KiB`（Bias 为 `2 KiB`）：
+  - 未融合：`7 × 1,024 + 2 = 7,170 KiB`；
+  - 融合后：`3 × 1,024 + 2 = 3,074 KiB`；
+  - 降幅：`(7170 - 3074) / 7170 ≈ 57.13%` —— 基本恒定为 `4/7 ≈ 57.1%`（因为消掉了 2 份中间矩阵的写+读共 4 份流量！）。
+- **练习 2**：在 Roofline 模型里，芯片实际性能上限是 `min(峰值算力, 显存带宽 × AI)`。当 `AI` 低时程序处于**访存受限区（Memory-Bound）**，哪怕算力翻倍也跑不快；融合消除了无效 GM 搬运，直接把 `AI` 从 `18.35` 推高到 `42.78 FLOPs/Byte`，让执行更接近**计算受限区（Compute-Bound）**，充分发挥硬件峰值算力。
+
+</Accordion>
+</Accordions>

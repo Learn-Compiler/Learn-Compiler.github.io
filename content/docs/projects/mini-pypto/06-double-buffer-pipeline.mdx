@@ -1,0 +1,90 @@
+---
+title: "06 Ping-Pong 双缓冲流水线"
+description: "拆解 PyPTO 最经典的性能杀手锏：用 2 倍片上缓冲换取搬运与计算的重叠执行。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+就算消掉了 GM 中间往返，每计算一块 Tile 还是需要先从 GM 把输入块 `Load` 到片上，再 `Compute`。  
+**单缓冲**下，`DMA` 和 `Cube/Vector` 只能你等我、我等你——硬件一半时间都在发呆！  
+这一课编写 **`--pypto-double-buffer`**，演示如何用 **Ping-Pong 双缓冲（Slot 0 / Slot 1）** 把搬运延迟隐藏在计算背后。
+
+---
+
+## 2. 核心概念与直觉
+
+<PyPTODoubleBufferDiagram />
+
+**关键思想：用空间换时间**！
+- 单缓冲只需要存 **1 份**当前正在算的 Tile；
+- 双缓冲开辟 **Slot 0（Ping）** 和 **Slot 1（Pong）** 两块槽位：
+  - 当 Cube/Vector 正在算 `Tile 0 [Slot 0]` 时，DMA **同时异步预取** `Tile 1 [Slot 1]`；
+  - 下一拍角色互换！只要 `T_compute >= T_load`，搬运时间就会被**完全掩盖**！
+
+---
+
+## 3. 最小可运行代码
+
+`lib/PyPTO/DoubleBufferPass.cpp` 核心逻辑：
+
+```cpp
+if (auto ld = dyn_cast<TLoadOp>(op)) {
+  int64_t tm = ld.getTileM().value_or(64);
+  int64_t tn = ld.getTileN().value_or(64);
+  auto resTy = cast<TileType>(ld.getResult().getType());
+  int64_t elemBytes = std::max<int64_t>(1, resTy.getElementType().getIntOrFloatBitWidth() / 8);
+  singleTileBytes += std::min(tm, resTy.getRows()) * std::min(tn, resTy.getCols()) * elemBytes;
+
+  ld.setPingPongAttr(builder.getBoolAttr(true));
+  ld.setBufferSlotAttr(builder.getI64IntegerAttr(slot % 2));
+  ld.setPipelineStageAttr(
+      builder.getStringAttr((slot % 2 == 0) ? "steady_ping" : "steady_pong"));
+  slot++;
+}
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+```text
+[pypto-double-buffer] @linear_relu: annotated 3 tload(s), single_buf=3.225000e+01 KiB, ping_pong_2x=6.450000e+01 KiB
+```
+
+这组数字是怎么算出来的？
+- `tload %A`：`64 × 64 × 4 B = 16 KiB`
+- `tload %B`：`64 × 64 × 4 B = 16 KiB`
+- `tload %Bias`：`1 × 64 × 4 B = 0.25 KiB`
+- 单缓冲合计：**`32.25 KiB`（`33,024 B`）**
+- Ping-Pong 双缓冲合计：**`64.50 KiB`（`66,048 B`）**——完全装得进常见 NPU 的 UB/L1 容量（例如 192 KiB ~ 512 KiB）！
+
+`04_double_buffered.mlir` 中可以看到每个 `tload`/`tstore` 都已被清晰标记了 `ping_pong`、`buffer_slot` 与 `pipeline_stage`。
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1：Tile 并不是越大越好**：如果把 `tile_shape` 调到 `256×256`，单缓冲就会暴涨到 `513 KiB`，双缓冲需要 **`1,026 KiB`**，直接爆掉片上 UB/L1（Spill 回 GM，性能反而断崖式下跌）！
+- **坑 2：教学版仅做 IR 调度标注，未生成硬件异步 DMA**：真实昇腾后端会把 `ping_pong = true` 的 `tload` 降低为双份物理地址 + `MTE2` 异步搬运指令 + `PIPE_MTE2/PIPE_M` 同步事件。
+- **上游参考**：MLIR `scf.for` 软件流水线见 `mlir/lib/Dialect/SCF/Transforms/LoopPipelining.cpp`。
+
+---
+
+## 6. 动手练习
+
+1. 如果把 `tile_shape` 从 `(64, 64)` 改成 `(128, 128)`，请手算 `single_buf_bytes` 和 `double_buf_bytes` 分别是多少 KiB？
+2. 当某个算子本身是 **访存密集型**（例如纯 `tadd`，`T_load >> T_compute`）时，Double Buffer 能把总耗时缩短到原来的 `1/2` 吗？为什么？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：
+  - `A` tile：`128 × 128 × 4 B = 64 KiB`
+  - `B` tile：`128 × 128 × 4 B = 64 KiB`
+  - `Bias` tile：`1 × 128 × 4 B = 0.5 KiB`
+  - 单缓冲合计：**`128.5 KiB`**；Ping-Pong 双缓冲合计：**`257.0 KiB`**！
+  （如果目标芯片 UB 只有 192 KiB 或 256 KiB，双缓冲就放不下，需要调小 `tile_shape`。）
+- **练习 2**：**不能**。Double Buffer 只能掩盖**较短**的那一侧，稳态每个 Tile 的耗时下界是 **`max(T_load, T_compute)`**。对于 `tadd` 这种访存密集型算子，如果 `T_load = 10`、`T_compute = 2`，串行是 `12`，双缓冲后最好也只能压到 `max(10, 2) = 10`（仍受 DMA 带宽限制）。
+
+</Accordion>
+</Accordions>

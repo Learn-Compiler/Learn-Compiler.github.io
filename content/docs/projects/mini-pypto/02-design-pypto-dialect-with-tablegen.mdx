@@ -1,0 +1,123 @@
+---
+title: "02 用 TableGen 编写 pypto 方言"
+description: "调用本机 mlir-tblgen-19 编写真实自定义类型 !pypto.tile 与 6 个 PTO-ISA 风格算子。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+在基础课 L4 中你见过 TableGen “写 20 行生成 500 行”。这一课我们真刀真枪用本机 **`mlir-tblgen-19` + CMake** 创建属于自己的 **`pypto` 方言**，把“存储空间（`gm` / `l1` / `ub`）”和“核心归属（`aic` / `aiv`）”直接写进 IR 类型与算子定义里！
+
+---
+
+## 2. 核心概念与直觉
+
+`labs/02-mini-pypto/include/PyPTO/` 由 3 个 `.td` 文件构成事实源（Source of Truth）：
+- **`PyPTODialect.td`**：声明方言名字 `pypto` 与命名空间 `::mlir::pypto`；
+- **`PyPTOTypes.td`**：声明自定义类型 **`!pypto.tile<rows x cols x f32, "l1"|"ub">`**，在类型系统里直接区分片上缓存层次；
+- **`PyPTOOps.td`**：声明 6 个 PTO-ISA 风格算子：
+  - 搬运：`pypto.tload`、`pypto.tstore`
+  - 计算：`pypto.tmatmul`（带 `[Pure]` 副作用特征）、`pypto.tadd`（`[Pure]`）、`pypto.trelu`（`[Pure]`）
+  - 同步：`pypto.tsync`（显式跨核事件 `from_core` → `to_core`, `event_id`）
+
+---
+
+## 3. 最小可运行代码
+
+`include/PyPTO/PyPTOTypes.td`：
+
+```llvm
+def PyPTO_TileType : PyPTO_Type<"Tile", "tile"> {
+  let summary = "On-chip tile stored in a specific Ascend-like memory space";
+  let parameters = (ins
+    "int64_t":$rows,
+    "int64_t":$cols,
+    "mlir::Type":$elementType,
+    StringRefParameter<"memory space (gm|l1|ub)">:$space
+  );
+  let hasCustomAssemblyFormat = 1;
+}
+```
+
+`include/PyPTO/PyPTOOps.td` 核心算子片段：
+
+```llvm
+def PyPTO_TLoadOp : PyPTO_Op<"tload"> {
+  let arguments = (ins
+    AnyMemRef:$src,
+    OptionalAttr<I64Attr>:$tile_m,
+    OptionalAttr<I64Attr>:$tile_n,
+    OptionalAttr<BoolAttr>:$ping_pong,
+    OptionalAttr<I64Attr>:$buffer_slot,
+    OptionalAttr<StrAttr>:$pipeline_stage
+  );
+  let results = (outs PyPTO_TileType:$result);
+  let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
+}
+
+def PyPTO_TSyncOp : PyPTO_Op<"tsync"> {
+  let arguments = (ins StrAttr:$from_core, StrAttr:$to_core, I64Attr:$event_id);
+  let assemblyFormat = "attr-dict";
+}
+```
+
+`CMakeLists.txt` 中只需 3 行宏就能在构建时自动调用 `mlir-tblgen-19`：
+
+```cmake
+set(LLVM_TARGET_DEFINITIONS include/PyPTO/PyPTOOps.td)
+mlir_tablegen(include/PyPTO/PyPTOOps.h.inc -gen-op-decls)
+mlir_tablegen(include/PyPTO/PyPTOOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(PyPTOOpsIncGen)
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+运行 `make -C labs/02-mini-pypto build-opt`：
+
+```text
+[1/13] Building include/PyPTO/PyPTODialect.h.inc...
+[2/13] Building include/PyPTO/PyPTODialect.cpp.inc...
+[3/13] Building include/PyPTO/PyPTOTypes.h.inc...
+[4/13] Building include/PyPTO/PyPTOTypes.cpp.inc...
+[5/13] Building include/PyPTO/PyPTOOps.cpp.inc...
+[6/13] Building include/PyPTO/PyPTOOps.h.inc...
+...
+[7/7] Linking CXX executable mini-pypto-opt
+```
+
+全部 6 份 `.inc` 生成文件与 6 个 C++ 源文件零警告编译链接通过！
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1（我们实测踩到的真实报错！）**：在 MLIR 19 中，TableGen 生成的 Op 默认会引用 `BytecodeOpInterface`。必须在 `PyPTODialect.h` 顶部显式 `#include "mlir/Bytecode/BytecodeOpInterface.h"`，否则会报 `'BytecodeOpInterface' is not a member of 'mlir'`。
+- **坑 2：`!pypto.tile<256x256xf32, "ub">` 的自定义解析**：`256x256xf32` 会被 MLIR 词法器切分成 `dimension_list`，使用 `hasCustomAssemblyFormat = 1` 并调用 `parser.parseDimensionList(...)` 最稳妥。
+- **上游参考**：MLIR 官方 `mlir/examples/toy/Ch3/include/toy/Ops.td`。
+
+---
+
+## 6. 动手练习
+
+1. 如果想给 `pypto.tload` / `pypto.tstore` 校验“不能把 `memref<256x256xf32>` 加载进形状不一致的 `!pypto.tile<64x64xf32, "ub">`”（或限制 `space` 只能是 `"l1"` / `"ub"`），该在 TableGen 或 C++ 里的哪个钩子做校验？
+2. 试着给 `PyPTOOps.td` 添加一个 `PyPTO_TScaleOp`（`pypto.tscale %x, %factor`），说说它应该归属 `aic` 还是 `aiv` 核心？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：两个层次都可以：
+  - **词法/类型解析阶段**：已经在 `lib/PyPTO/PyPTODialect.cpp` 的 `TileType::parse` 里校验了 `space != "gm" && space != "l1" && space != "ub"` 及维度 `dims.size() != 2`；
+  - **算子不变量校验阶段**：在 `PyPTOOps.td` 中给 `PyPTO_TLoadOp` 加上 `let hasVerifier = 1;`，然后在 C++ 中实现 `LogicalResult TLoadOp::verify()`，检查 `src`（`MemRefType`）和 `result`（`TileType`）的 elementType 是否相同（以及是否允许整块映射或分块映射）。
+- **练习 2**：`tscale`（乘以标量系数）属于逐元素向量运算，应归属 **`aiv`（Vector 核心）**！在 `PyPTOOps.td` 里添加：
+  ```llvm
+  def PyPTO_TScaleOp : PyPTO_Op<"tscale", [Pure]> {
+    let arguments = (ins PyPTO_TileType:$input, F32Attr:$factor, OptionalAttr<StrAttr>:$core);
+    let results = (outs PyPTO_TileType:$result);
+    let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+  }
+  ```
+  并在 `CoreSchedulePass.cpp` 中为 `TScaleOp` 标记 `core = "aiv"`（与相邻的 `tadd`/`trelu` 之间无需插入 `tsync`）。
+
+</Accordion>
+</Accordions>

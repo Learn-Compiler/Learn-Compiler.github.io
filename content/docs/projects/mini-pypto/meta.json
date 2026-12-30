@@ -1,0 +1,15 @@
+{
+  "title": "mini-pypto：自研 MLIR Tile DSL 实战",
+  "description": "项目实战 · 复刻华为 PyPTO 核心思想：TableGen 方言、融合、AIC/AIV 调度与双缓冲",
+  "root": true,
+  "pages": [
+    "index",
+    "01-why-pypto-and-tile-dsl",
+    "02-design-pypto-dialect-with-tablegen",
+    "03-pythonic-dsl-frontend",
+    "04-tile-fusion-eliminating-gm-traffic",
+    "05-aic-aiv-scheduling-and-tsync",
+    "06-double-buffer-pipeline",
+    "07-lowering-benchmark-and-verification"
+  ]
+}

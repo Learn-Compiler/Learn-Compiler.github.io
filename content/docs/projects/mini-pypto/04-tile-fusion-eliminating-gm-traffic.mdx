@@ -1,0 +1,97 @@
+---
+title: "04 Tile 融合：消除 GM 中间往返"
+description: "手写 --pypto-fusion Pass，用经典的 RAUW 机制消除 1 MiB 无效 GM 流量。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+看懂了 `01_pypto_raw.mlir` 就会发现一个刺眼的浪费：  
+`%3 = pypto.tmatmul` 算完明明还在片上 `ub` 里，却被 `tstore` 写回 GM 临时内存 `%0`，紧接着下一行又被 `tload` 搬回 `ub`！  
+这一课我们写一个约 80 行的 C++ Pass **`--pypto-fusion`**，把两轮无效 GM 往返**一刀切掉**！
+
+---
+
+## 2. 核心概念与直觉
+
+<PyPTOFusionMemoryDiagram />
+
+这个 Pass 的规则极其优雅，用到的正是你在 [L4](/docs/foundations/mlir-cpp/04-l4-mlir-patterns) 学过的 **RAUW（`replaceAllUsesWith`）**：
+1. 找到 `pypto.tload %tmp`，确认 `%tmp` 是局部 `memref.alloc()`（**不是函数外部输出参数！**）；
+2. 确认 `%tmp` 的使用者**只有 1 个 `tstore` + 这 1 个 `tload`**（说明没有其他算子偷偷读取或逃逸它）；
+3. 直接把 `tload` 的返回值**全部替换成** `tstore` 写入的片上 `%tile`；
+4. 删除 `tload`、`tstore` 和已经变成死代码的 `memref.alloc()`，重复执行直到不动点！
+
+---
+
+## 3. 最小可运行代码
+
+`lib/PyPTO/TileFusionPass.cpp` 核心逻辑：
+
+```cpp
+auto alloc = load.getSrc().getDefiningOp<memref::AllocOp>();
+if (!alloc) continue;
+// 校验 %alloc 的 user 仅含 1 个 tstore 与 1 个 tload
+if (storeCount != 1 || !matchingStore || userCount != 2) continue;
+
+Value producedTile = matchingStore.getSrc();
+load.getResult().replaceAllUsesWith(producedTile);  // RAUW: 直连片上 Tile!
+
+savedBytes += memrefBytes(cast<MemRefType>(alloc.getType())) * 2; // 1 write + 1 read
+fusedPairs++;
+load.erase();
+matchingStore.erase();
+alloc.erase();
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+运行日志：
+```text
+[pypto-fusion] @linear_relu: eliminated 2 GM round-trip(s), saved 1.024000e+03 KiB of GM traffic
+```
+
+融合后的 `02_fused.mlir` 从 **19 行缩减到 11 行**，所有中间 `memref.alloc()`、`tstore`、`tload` 彻底消失：
+
+```llvm
+module {
+  func.func @linear_relu(%arg0: memref<256x256xf32>, %arg1: memref<256x256xf32>, %arg2: memref<1x256xf32>, %arg3: memref<256x256xf32>)
+      attributes {llvm.emit_c_interface, pypto.fused_pairs = 2 : i64, pypto.saved_gm_bytes = 1048576 : i64} {
+    %0 = pypto.tload %arg0 {tile_m = 64 : i64, tile_n = 64 : i64} : memref<256x256xf32> -> <256x256xf32, "l1">
+    %1 = pypto.tload %arg1 {tile_m = 64 : i64, tile_n = 64 : i64} : memref<256x256xf32> -> <256x256xf32, "l1">
+    %2 = pypto.tmatmul %0, %1 : (<256x256xf32, "l1">, <256x256xf32, "l1">) -> <256x256xf32, "ub">
+    %3 = pypto.tload %arg2 {tile_m = 64 : i64, tile_n = 64 : i64} : memref<1x256xf32> -> <1x256xf32, "ub">
+    %4 = pypto.tadd %2, %3 : (<256x256xf32, "ub">, <1x256xf32, "ub">) -> <256x256xf32, "ub">
+    %5 = pypto.trelu %4 : <256x256xf32, "ub"> -> <256x256xf32, "ub">
+    pypto.tstore %5, %arg3 : <256x256xf32, "ub">, memref<256x256xf32>
+    return
+  }
+}
+```
+
+仅靠这一个不到 80 行的 Pass，我们就省掉了整整 **`1,048,576 B = 1 MiB`（-57.1%）** 的无效 GM 流量！
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1：删除 Op 必须在 `walk` 外面或跳出循环重启（不动点）**：如果在遍历 `func.walk` 的同时直接 `erase()` 当前/相邻操作，很容易引发迭代器失效崩溃。
+- **坑 2：必须检查 `userCount == 2`**：如果 `%tmp` 同时还被另一个分支的 `tload` 读取，或者它本身是函数参数 `%Out`，贸然融合会破坏数据正确性！
+- **上游参考**：MLIR 中消除冗余 load/store 转发的经典思路可见 `mlir/lib/Dialect/MemRef/Transforms/` 及 Linalg 融合 `Fusion.cpp`。
+
+---
+
+## 6. 动手练习
+
+1. 如果某个 `tmp_mm` 除了被 `tadd` 读取，还被 `tstore` 当作调试返回值写给了另一个 `tload`（共 3 个 user），我们的 `TileFusionPass` 会融合它吗？为什么？
+2. 为什么我们在 `savedBytes` 计算里乘了 `2`（`memrefBytes(memTy) * 2`）？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：**不会**。代码中显式判断了 `if (storeCount != 1 || !matchingStore || userCount != 2) continue;`。如果还有第 2 个消费者读取 `%tmp_mm`，说明 `%tmp_mm` 被多处共享；如果要安全融合，必须把所有读取它的 `tload` 一起 RAUW 替换成片上 `%tile`，并确认它没有被任何未知操作或函数返回值引用后，才能安全删除 `tstore` 和 `alloc`。
+- **练习 2**：因为消除一对 `tstore %tile, %tmp` + `tload %tmp` 同时省掉了 **1 次 GM 写入（`256 KiB`）** 和 **1 次 GM 读取（`256 KiB`）**，共 `512 KiB`。本例中有 `tmp_mm` 和 `tmp_add` 两对，所以总计节省 `2 × 512 KiB = 1,024 KiB = 1 MiB`！
+
+</Accordion>
+</Accordions>

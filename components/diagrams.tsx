@@ -620,3 +620,209 @@ export function MemRefAbiDiagram() {
     </DiagramFrame>
   );
 }
+
+export function PyPTOArchitectureDiagram() {
+  const nodes = [
+    { top: 'DSL', title: '@pypto.kernel', sub: 'Python AST 前端', color: '#ea580c' },
+    { top: 'TableGen', title: 'pypto Dialect', sub: '!pypto.tile / 6 Ops', color: '#2563eb' },
+    { top: 'Pass 1', title: 'pypto-fusion', sub: '消 2 组 GM 往返', color: '#16a34a' },
+    { top: 'Pass 2', title: 'core-schedule', sub: 'AIC/AIV + 1 tsync', color: '#9333ea' },
+    { top: 'Pass 3', title: 'double-buffer', sub: 'Ping-Pong 双槽规划', color: '#ca8a04' },
+    { top: 'Lower', title: 'SCF → LLVM .so', sub: '实测 12.24x 加速', color: '#dc2626' },
+  ];
+  return (
+    <DiagramFrame title="mini-pypto 编译架构：Python Tile DSL → 自定义 MLIR 方言 → 优化与原生执行">
+      <svg
+        viewBox="0 0 920 118"
+        className="w-full min-w-[740px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker
+            id="lc-arr-pto"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        {nodes.map((n, i) => {
+          const x = 8 + i * 152;
+          return (
+            <g key={n.title}>
+              <rect
+                x={x}
+                y={14}
+                width={134}
+                height={90}
+                rx={12}
+                className="fill-fd-secondary"
+                stroke={n.color}
+                strokeWidth={2}
+              />
+              <text
+                x={x + 67}
+                y={36}
+                textAnchor="middle"
+                fontSize={11}
+                fontWeight={800}
+                fill={n.color}
+                fontFamily="monospace"
+              >
+                {n.top}
+              </text>
+              <text
+                x={x + 67}
+                y={60}
+                textAnchor="middle"
+                fontSize={12.5}
+                fontWeight={700}
+                className="fill-fd-foreground"
+              >
+                {n.title}
+              </text>
+              <text
+                x={x + 67}
+                y={82}
+                textAnchor="middle"
+                fontSize={10.5}
+                className="fill-fd-muted-foreground"
+              >
+                {n.sub}
+              </text>
+              {i < nodes.length - 1 && (
+                <line
+                  x1={x + 134}
+                  y1={59}
+                  x2={x + 150}
+                  y2={59}
+                  className="stroke-fd-muted-foreground"
+                  strokeWidth={2}
+                  markerEnd="url(#lc-arr-pto)"
+                />
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function PyPTOFusionMemoryDiagram() {
+  return (
+    <DiagramFrame title="Tile 融合对比（256×256 f32）：消除中间 GM/HBM 往返（实测 -57.1% 访存流量）">
+      <svg
+        viewBox="0 0 820 198"
+        className="w-full min-w-[660px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker
+            id="lc-arr-fm"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="5.5"
+            markerHeight="5.5"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+
+        {/* Unfused Row */}
+        <text x={16} y={26} fontSize={12} fontWeight={800} fill="#dc2626">未融合基线（GM = 1,793 KiB · AI = 18.35 FLOPs/B）</text>
+        <rect x={16} y={38} width={110} height={44} rx={8} className="fill-fd-secondary" stroke="#dc2626" strokeWidth={1.8} />
+        <text x={71} y={64} textAnchor="middle" fontSize={11.5} fontWeight={700} className="fill-fd-foreground">tmatmul (AIC)</text>
+        <line x1={126} y1={60} x2={152} y2={60} className="stroke-fd-muted-foreground" strokeWidth={1.8} markerEnd="url(#lc-arr-fm)" />
+        <rect x={156} y={38} width={118} height={44} rx={8} fill="#fee2e2" stroke="#dc2626" strokeWidth={1.8} />
+        <text x={215} y={58} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#991b1b">GM tmp_mm</text>
+        <text x={215} y={73} textAnchor="middle" fontSize={9.5} fill="#991b1b">W+R = 512 KiB</text>
+        <line x1={274} y1={60} x2={300} y2={60} className="stroke-fd-muted-foreground" strokeWidth={1.8} markerEnd="url(#lc-arr-fm)" />
+        <rect x={304} y={38} width={104} height={44} rx={8} className="fill-fd-secondary" stroke="#2563eb" strokeWidth={1.8} />
+        <text x={356} y={64} textAnchor="middle" fontSize={11.5} fontWeight={700} className="fill-fd-foreground">tadd (AIV)</text>
+        <line x1={408} y1={60} x2={434} y2={60} className="stroke-fd-muted-foreground" strokeWidth={1.8} markerEnd="url(#lc-arr-fm)" />
+        <rect x={438} y={38} width={118} height={44} rx={8} fill="#fee2e2" stroke="#dc2626" strokeWidth={1.8} />
+        <text x={497} y={58} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#991b1b">GM tmp_add</text>
+        <text x={497} y={73} textAnchor="middle" fontSize={9.5} fill="#991b1b">W+R = 512 KiB</text>
+        <line x1={556} y1={60} x2={582} y2={60} className="stroke-fd-muted-foreground" strokeWidth={1.8} markerEnd="url(#lc-arr-fm)" />
+        <rect x={586} y={38} width={104} height={44} rx={8} className="fill-fd-secondary" stroke="#2563eb" strokeWidth={1.8} />
+        <text x={638} y={64} textAnchor="middle" fontSize={11.5} fontWeight={700} className="fill-fd-foreground">trelu (AIV)</text>
+        <line x1={690} y1={60} x2={716} y2={60} className="stroke-fd-muted-foreground" strokeWidth={1.8} markerEnd="url(#lc-arr-fm)" />
+        <rect x={720} y={38} width={84} height={44} rx={8} className="fill-fd-secondary" stroke="#64748b" strokeWidth={1.8} />
+        <text x={762} y={64} textAnchor="middle" fontSize={11} fontWeight={700} className="fill-fd-foreground">GM Out</text>
+
+        {/* Fused Row */}
+        <text x={16} y={118} fontSize={12} fontWeight={800} fill="#16a34a">PyPTO 融合后（GM = 769 KiB · AI = 42.78 FLOPs/B · 省 1,024 KiB！）</text>
+        <rect x={16} y={128} width={674} height={54} rx={12} className="fill-fd-secondary" stroke="#16a34a" strokeWidth={2.2} strokeDasharray="6 4" />
+        <text x={353} y={142} textAnchor="middle" fontSize={10} fontWeight={700} fill="#16a34a">片上 UB / L1 驻留（零中间 GM 写回）</text>
+        <rect x={32} y={148} width={150} height={26} rx={6} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.5} />
+        <text x={107} y={165} textAnchor="middle" fontSize={11} fontWeight={700} fill="#9a3412">tmatmul [AIC]</text>
+        <line x1={182} y1={161} x2={214} y2={161} className="stroke-fd-muted-foreground" strokeWidth={1.6} markerEnd="url(#lc-arr-fm)" />
+        <rect x={218} y={148} width={78} height={26} rx={6} fill="#f3e8ff" stroke="#9333ea" strokeWidth={1.5} />
+        <text x={257} y={165} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#6b21a8">tsync #0</text>
+        <line x1={296} y1={161} x2={328} y2={161} className="stroke-fd-muted-foreground" strokeWidth={1.6} markerEnd="url(#lc-arr-fm)" />
+        <rect x={332} y={148} width={150} height={26} rx={6} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.5} />
+        <text x={407} y={165} textAnchor="middle" fontSize={11} fontWeight={700} fill="#1e40af">tadd [AIV]</text>
+        <line x1={482} y1={161} x2={514} y2={161} className="stroke-fd-muted-foreground" strokeWidth={1.6} markerEnd="url(#lc-arr-fm)" />
+        <rect x={518} y={148} width={154} height={26} rx={6} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.5} />
+        <text x={595} y={165} textAnchor="middle" fontSize={11} fontWeight={700} fill="#1e40af">trelu [AIV] (无 sync)</text>
+        <line x1={690} y1={155} x2={716} y2={155} className="stroke-fd-muted-foreground" strokeWidth={1.8} markerEnd="url(#lc-arr-fm)" />
+        <rect x={720} y={133} width={84} height={44} rx={8} className="fill-fd-secondary" stroke="#16a34a" strokeWidth={2} />
+        <text x={762} y={159} textAnchor="middle" fontSize={11} fontWeight={700} className="fill-fd-foreground">GM Out</text>
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function PyPTODoubleBufferDiagram() {
+  return (
+    <DiagramFrame title="Ping-Pong 双缓冲时间轴（教学模型：单缓冲 32.25 KiB vs 双缓冲 64.50 KiB）">
+      <svg
+        viewBox="0 0 820 186"
+        className="w-full min-w-[660px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        {/* Single buffer */}
+        <text x={16} y={24} fontSize={12} fontWeight={800} fill="#dc2626">单缓冲（搬运与计算串行，存在大量气泡 Bubble）</text>
+        <text x={16} y={51} fontSize={10.5} fontWeight={700} className="fill-fd-muted-foreground">DMA</text>
+        <text x={16} y={76} fontSize={10.5} fontWeight={700} className="fill-fd-muted-foreground">Cube/Vec</text>
+        <rect x={80} y={34} width={96} height={22} rx={4} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.5} />
+        <text x={128} y={49} textAnchor="middle" fontSize={10} fill="#1e40af" fontWeight={700}>Load T0</text>
+        <rect x={180} y={60} width={116} height={22} rx={4} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.5} />
+        <text x={238} y={75} textAnchor="middle" fontSize={10} fill="#9a3412" fontWeight={700}>Compute T0</text>
+        <rect x={300} y={34} width={96} height={22} rx={4} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.5} />
+        <text x={348} y={49} textAnchor="middle" fontSize={10} fill="#1e40af" fontWeight={700}>Load T1</text>
+        <rect x={400} y={60} width={116} height={22} rx={4} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.5} />
+        <text x={458} y={75} textAnchor="middle" fontSize={10} fill="#9a3412" fontWeight={700}>Compute T1</text>
+        <rect x={520} y={34} width={96} height={22} rx={4} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.5} />
+        <text x={568} y={49} textAnchor="middle" fontSize={10} fill="#1e40af" fontWeight={700}>Load T2</text>
+        <rect x={620} y={60} width={116} height={22} rx={4} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.5} />
+        <text x={678} y={75} textAnchor="middle" fontSize={10} fill="#9a3412" fontWeight={700}>Compute T2</text>
+
+        {/* Double buffer */}
+        <text x={16} y={114} fontSize={12} fontWeight={800} fill="#16a34a">Ping-Pong 双缓冲（Slot 0 / Slot 1 交替，搬运被计算掩盖）</text>
+        <text x={16} y={141} fontSize={10.5} fontWeight={700} className="fill-fd-muted-foreground">DMA</text>
+        <text x={16} y={166} fontSize={10.5} fontWeight={700} className="fill-fd-muted-foreground">Cube/Vec</text>
+        <rect x={80} y={124} width={96} height={22} rx={4} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.5} />
+        <text x={128} y={139} textAnchor="middle" fontSize={10} fill="#1e40af" fontWeight={700}>Load T0 [S0]</text>
+        <rect x={180} y={124} width={116} height={22} rx={4} fill="#dcfce7" stroke="#16a34a" strokeWidth={1.5} />
+        <text x={238} y={139} textAnchor="middle" fontSize={10} fill="#166534" fontWeight={700}>Load T1 [S1]</text>
+        <rect x={180} y={150} width={116} height={22} rx={4} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.5} />
+        <text x={238} y={165} textAnchor="middle" fontSize={10} fill="#9a3412" fontWeight={700}>Compute T0 [S0]</text>
+        <rect x={300} y={124} width={116} height={22} rx={4} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.5} />
+        <text x={358} y={139} textAnchor="middle" fontSize={10} fill="#1e40af" fontWeight={700}>Load T2 [S0]</text>
+        <rect x={300} y={150} width={116} height={22} rx={4} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.5} />
+        <text x={358} y={165} textAnchor="middle" fontSize={10} fill="#9a3412" fontWeight={700}>Compute T1 [S1]</text>
+        <rect x={420} y={150} width={116} height={22} rx={4} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.5} />
+        <text x={478} y={165} textAnchor="middle" fontSize={10} fill="#9a3412" fontWeight={700}>Compute T2 [S0]</text>
+        <text x={556} y={165} fontSize={11} fontWeight={700} fill="#16a34a">← 稳态总耗时显著缩短</text>
+      </svg>
+    </DiagramFrame>
+  );
+}

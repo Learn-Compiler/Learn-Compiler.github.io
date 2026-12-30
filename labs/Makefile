@@ -1,5 +1,5 @@
 # Learn-Compiler 实验代码总入口
-.PHONY: all run clean modelc
+.PHONY: all run clean modelc pypto
 
 all:
 	$(MAKE) -C 00-mlir-cpp all
@@ -12,3 +12,6 @@ clean:
 
 modelc:
 	$(MAKE) -C 01-mini-model-compiler run
+
+pypto:
+	$(MAKE) -C 02-mini-pypto run

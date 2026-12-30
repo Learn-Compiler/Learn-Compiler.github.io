@@ -1,0 +1,61 @@
+---
+title: "mini-pypto：自研 MLIR Tile DSL 实战总览"
+description: "用 TableGen + MLIR 19 复刻华为 PyPTO 核心范式，亲眼验证 Tile DSL 为何能把性能提升 12.24 倍。"
+---
+
+> **前置知识**：建议先阅读 [MLIR × C++ 基础教程（L0 ~ L5）](/docs/foundations/mlir-cpp) 与 [MLIR 端到端模型编译器实战](/docs/projects/mini-model-compiler)。  
+> **实测环境**：Ubuntu WSL · **LLVM/MLIR 19.1.7 + `mlir-tblgen-19`** · CMake + Ninja · Python 3.10 + NumPy。  
+> **完整源码**：仓库 `labs/02-mini-pypto/`（含真实 TableGen `.td`、4 个 C++ 优化/降级 Pass、Python DSL 前端及基准测试脚本）。
+
+> **诚实边界说明**：本机为 x86_64 CPU 而非物理昇腾 910B NPU。本教程明确区分：
+> - **真实编译执行与计时**：优化前后两条路径均由 LLVM 19 编译成原生 `.so` 在 CPU 上实跑，并与 NumPy 黄金结果对拍；
+> - **昇腾 NPU 硬件视角模型**：基于 Pass 静态分析的 **GM 访存字节数、算术强度、UB/L1 容量、AIC/AIV `tsync` 与 Ping-Pong 双缓冲时间轴**。
+
+---
+
+## 一、我们要亲手造出什么？
+
+<PyPTOArchitectureDiagram />
+
+| 华为 PyPTO / PTO-ISA 核心特征 | `mini-pypto` 中的真实实现 |
+| --- | --- |
+| **Tile-based 编程模型**（Tensor → Tile → Block） | `@pypto.kernel(tile_shape=(64, 64))` + `!pypto.tile<MxNxf32, space>` 自定义类型 |
+| **显式存储层次与搬运原语**（`GM` ↔ `L1` / `UB`） | `pypto.tload`、`pypto.tstore` 及 `"gm" / "l1" / "ub"` 空间标签 |
+| **AIC（Cube）/ AIV（Vector）异构协同** | `--pypto-core-schedule` 自动映射核心并仅在跨核边界插入最小 `pypto.tsync` |
+| **大融合与 Ping-Pong 双缓冲** | `--pypto-fusion` 消除中间 GM 往返；`--pypto-double-buffer` 标注双槽流水阶段 |
+
+---
+
+## 二、核心实测数据一览（`256×256` f32，`tile=64×64`）
+
+| 指标 | 未融合基线 (`lib_unfused.so`) | `mini-pypto` 融合分块 (`lib_pypto_fused.so`) | 提升幅度 |
+| --- | --- | --- | --- |
+| **GM（HBM）总访存量** | `1,793 KiB` | `769 KiB` | **-57.1%**（省 `1,024 KiB`） |
+| **算术强度（FLOPs / Byte）** | `18.35` | `42.78` | **2.33×** |
+| **AIC / AIV 跨核 `tsync`** | 无显式片上调度 | **`1` 次**（仅 `AIC → AIV` 边界） | 最小同步 |
+| **片上输入双缓冲占用** | — | `32.25 KiB`（单）/ `64.50 KiB`（双） | 可放入 UB/L1 |
+| **CPU 真实墙钟耗时** | `8.997 ms` | **`0.735 ms`** | **`12.24×`** |
+| **与 NumPy 最大绝对误差** | `4.196e-05` | `4.196e-05` | **`PASS`** |
+
+---
+
+## 三、课程路线图（7 课讲透设计、优化与验证）
+
+| 章节 | 主题 | 对应源码 |
+| --- | --- | --- |
+| [01 为什么需要 PyPTO 与 Tile DSL？](/docs/projects/mini-pypto/01-why-pypto-and-tile-dsl) | 访存墙、Roofline 模型、昇腾 AIC/AIV 架构与 MLIR 分层优势 | — |
+| [02 用 TableGen 编写 `pypto` 方言](/docs/projects/mini-pypto/02-design-pypto-dialect-with-tablegen) | `mlir-tblgen-19` 实战：定义 `!pypto.tile` 与 6 个 PTO-ISA 风格算子 | `include/PyPTO/*.td` |
+| [03 Pythonic `mini-pypto` DSL 前端](/docs/projects/mini-pypto/03-pythonic-dsl-frontend) | `@pypto.kernel` 装饰器与 AST 编译发射 `.mlir` | `frontend/mini_pypto.py` |
+| [04 Tile 融合：消除 GM 中间往返](/docs/projects/mini-pypto/04-tile-fusion-eliminating-gm-traffic) | 手写 `--pypto-fusion`（RAUW 消 `tstore`/`tload`），GM 流量直降 57.1% | `lib/PyPTO/TileFusionPass.cpp` |
+| [05 AIC/AIV 异构调度与最小 `tsync`](/docs/projects/mini-pypto/05-aic-aiv-scheduling-and-tsync) | 区分 Cube 与 Vector 核心，只在跨核边界插同步并估算算术强度 | `lib/PyPTO/CoreSchedulePass.cpp` |
+| [06 Ping-Pong 双缓冲流水线](/docs/projects/mini-pypto/06-double-buffer-pipeline) | 理解搬运/计算重叠（Overlap）、UB 容量权衡与 `buffer_slot` 标注 | `lib/PyPTO/DoubleBufferPass.cpp` |
+| [07 降级为原生库、精度对拍与性能复盘](/docs/projects/mini-pypto/07-lowering-benchmark-and-verification) | `pypto → scf.for → llvm → .so`，实测 `12.24×` 加速并分析来源 | `ConvertPyPTOToStandardPass.cpp` |
+
+---
+
+## 四、一键跑通
+
+```bash
+cd labs/02-mini-pypto
+make run   # TableGen 生成 -> 编译 mini-pypto-opt -> 发射 IR -> 4 个 Pass -> LLVM .so -> 计时与对拍
+```

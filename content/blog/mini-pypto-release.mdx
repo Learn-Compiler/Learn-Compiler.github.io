@@ -1,0 +1,13 @@
+---
+title: "新系列上线：mini-pypto——用 MLIR 19 复刻华为 PyPTO 核心思想"
+description: "基于 mlir-tblgen-19 打造真实自定义方言 !pypto.tile，实测融合消 57.1% GM 流量与 12.24x CPU 加速。"
+---
+
+我们新增了第二套项目实战系列：**[mini-pypto：自研 MLIR Tile DSL 实战](/docs/projects/mini-pypto)**。
+
+相比上一套 `mini-model-compiler`，这一系列更进一步，直接用本机 **`mlir-tblgen-19` + CMake** 编写真实的 MLIR 自定义方言 `pypto`，把华为 **PyPTO / PTO-ISA** 的核心性能思想全部做成可运行、可度量的代码：
+
+- **TableGen 自定义方言**：`!pypto.tile<MxNxf32, "l1"|"ub">` + `tload`/`tstore`/`tmatmul`/`tadd`/`trelu`/`tsync`；
+- **三大核心 Pass**：`--pypto-fusion`（消除 1 MiB GM 往返，**-57.1% 访存**）、`--pypto-core-schedule`（AIC/AIV 自动分工 + 最小 **`1` 次 `tsync`**）、`--pypto-double-buffer`（Ping-Pong 双槽规划 `32.25 KiB → 64.50 KiB`）；
+- **真实性能对拍**：降级生成 `lib_unfused.so` 与 `lib_pypto_fused.so`，`256×256` f32 实测耗时 **`8.997 ms → 0.735 ms`（`12.24×` 加速）**，`max_abs_err = 4.196e-05`（PASS）；
+- **每章课后完整答案**：全系列 7 课末尾均直接展示练习题，下方折叠框附完整代码与本机实测输出。

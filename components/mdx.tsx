@@ -10,6 +10,9 @@ import {
   ModelCompilerPipelineDiagram,
   FrontendBridgeDiagram,
   MemRefAbiDiagram,
+  PyPTOArchitectureDiagram,
+  PyPTOFusionMemoryDiagram,
+  PyPTODoubleBufferDiagram,
 } from './diagrams';
 import { SeriesCatalog } from './series-catalog';
 
@@ -27,6 +30,9 @@ export function getMDXComponents(components?: MDXComponents) {
     ModelCompilerPipelineDiagram,
     FrontendBridgeDiagram,
     MemRefAbiDiagram,
+    PyPTOArchitectureDiagram,
+    PyPTOFusionMemoryDiagram,
+    PyPTODoubleBufferDiagram,
     SeriesCatalog,
     ...components,
   } satisfies MDXComponents;

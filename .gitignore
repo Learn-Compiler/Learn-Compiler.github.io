@@ -31,3 +31,4 @@ build/
 # Python venv & model compiler artifacts
 .venv/
 labs/01-mini-model-compiler/artifacts/
+labs/02-mini-pypto/artifacts/

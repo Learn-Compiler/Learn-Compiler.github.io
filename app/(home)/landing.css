@@ -116,22 +116,6 @@ body:has(> .landing),
   color: var(--ink);
 }
 
-/* Tailwind v4 token bridge for verbatim Fumadocs story.tsx utilities */
-@theme inline {
-  --color-paper: var(--paper);
-  --color-ink: var(--ink);
-  --color-ink-muted: var(--ink-muted);
-  --color-ink-rule: var(--ink-rule);
-  --color-orange: var(--orange);
-  --color-orange-ink: var(--orange-ink);
-  --color-on-orange: var(--on-orange);
-  --color-body: var(--body);
-  --color-cap: var(--cap);
-  --color-seat: var(--seat);
-  --color-glass: var(--glass);
-  --color-graphite: var(--graphite);
-}
-
 :root:has(> body > .landing),
 body:has(> .landing),
 .landing {
@@ -169,11 +153,19 @@ body:has(> .landing),
 }
 
 .lc-wordmark {
-  font-size: clamp(3.2rem, 10.6vw, 8.2rem);
-  line-height: 0.84;
+  font-size: clamp(2.1rem, 4.8vw, 4.8rem);
+  line-height: 0.9;
   font-weight: 800;
-  letter-spacing: -0.055em;
+  letter-spacing: -0.05em;
   color: var(--orange);
   user-select: none;
   white-space: nowrap;
+  max-width: 100%;
+}
+
+.lc-readout {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1rem;
+  letter-spacing: 0.02em;
 }

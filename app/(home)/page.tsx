@@ -94,9 +94,9 @@ export default function HomePage() {
           </div>
         </div>
 
-        <div className="grid justify-items-center">
+        <div className="grid min-w-0 w-full justify-items-center">
           <CompilerMachine />
-          <p aria-hidden className="lc-wordmark -mt-[0.34em] -mb-[0.1em] text-center">
+          <p aria-hidden className="lc-wordmark -mt-[0.18em] pb-1 text-center">
             LearnCompiler
           </p>
         </div>

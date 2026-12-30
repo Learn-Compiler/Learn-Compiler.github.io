@@ -2,6 +2,22 @@
 @import 'fumadocs-ui/css/neutral.css';
 @import 'fumadocs-ui/css/preset.css';
 
+/* Tailwind v4 token bridge for landing / blog / about utilities */
+@theme inline {
+  --color-paper: var(--paper);
+  --color-ink: var(--ink);
+  --color-ink-muted: var(--ink-muted);
+  --color-ink-rule: var(--ink-rule);
+  --color-orange: var(--orange);
+  --color-orange-ink: var(--orange-ink);
+  --color-on-orange: var(--on-orange);
+  --color-body: var(--body);
+  --color-cap: var(--cap);
+  --color-seat: var(--seat);
+  --color-glass: var(--glass);
+  --color-graphite: var(--graphite);
+}
+
 html {
   scrollbar-gutter: stable;
 }

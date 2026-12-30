@@ -87,7 +87,7 @@ export function CompilerMachine() {
   }
 
   return (
-    <div className="lc-machine relative z-10 w-full p-4 sm:p-5">
+    <div className="lc-machine relative z-10 w-full min-w-0 max-w-full p-4 sm:p-5">
       {/* Top nameplate + LED indicator */}
       <div className="mb-3 flex items-center justify-between gap-2 px-1">
         <div className="flex items-center gap-2">

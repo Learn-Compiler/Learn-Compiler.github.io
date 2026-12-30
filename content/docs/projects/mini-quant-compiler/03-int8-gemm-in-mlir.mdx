@@ -1,0 +1,46 @@
+---
+title: "03 MLIR 中的 INT8 GEMM"
+description: "拆解标准工业界量化数据流：i8 扩位 i32 乘加累加 → 乘 m1 反量化 → ReLU → 重定量回 i8。"
+---
+
+## 1. 为什么必须用 `i32` 累加？
+
+<Int8GemmAccumDiagram />
+
+两个 `int8` 相乘最大值是 `127 × 127 = 16,129`（早已超出 `int8` 上限 `127`！）；累加 `K = 256` 次最大可达 `4,129,024`，因此必须先用 **`arith.extsi i8 to i32`** 无损扩位，再用 **`i32` 累加器** 保证绝不溢出！
+
+## 2. 真实 MLIR 代码（`02_int8_mlp.mlir` 核心片段）
+
+```llvm
+%mid_q = memref.alloca() : memref<16x256xi8>   // 中间激活也省 4×！
+
+%acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %izero) -> (i32) {
+  %xq8 = memref.load %Xq[%i, %k] : memref<16x128xi8>
+  %wq8 = memref.load %W1q[%k, %j] : memref<128x256xi8>
+  %x32 = arith.extsi %xq8 : i8 to i32
+  %w32 = arith.extsi %wq8 : i8 to i32
+  %p32 = arith.muli %x32, %w32 : i32
+  %ns  = arith.addi %s, %p32 : i32
+  scf.yield %ns : i32
+}
+%acc_f   = arith.sitofp %acc : i32 to f32
+%deq     = arith.mulf %acc_f, %m1 : f32
+%relued  = arith.maximumf %sum, %fzero : f32
+%scaled  = arith.mulf %relued, %inv_sa : f32
+%clamped = arith.minimumf %scaled, %c127 : f32
+%q8      = arith.trunci (arith.fptosi %clamped) : i8
+```
+
+## 3. 动手练习
+
+1. 如果某层 `ReLU` 之前的输出已经经过 `arith.maximumf %sum, %fzero`（非负），那在重定量回 `i8` 时还需要再做 `max(..., -127.0)` 下界截断吗？
+2. 为什么我们在 `emit_int8` 中存的是 `inv_sa = 1.0 / s_act1` 而不是每次除以 `s_act1`？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：**不需要**！经过 `ReLU` 后结果一定 `>= 0`，乘正数 `inv_sa` 后依然 `>= 0`，所以只需要做上界 `minimumf %scaled, %c127` 即可安全转回 `i8`（生产环境甚至可以用 `uint8 [0, 255]` 白赚 1 bit 精度！）。
+- **练习 2**：浮点**乘法**的吞吐和延迟远优于浮点**除法**；把 `1.0 / s_act1` 在编译期提前算成常量 `inv_sa`，内循环就能把除法变成更快的乘法。
+
+</Accordion>
+</Accordions>

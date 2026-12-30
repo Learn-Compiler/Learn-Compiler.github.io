@@ -1,0 +1,11 @@
+---
+title: "新系列上线：mini-quant-compiler（INT8 PTQ 量化编译器实战）"
+description: "对称 INT8 校准 + MLIR i8×i8→i32 GEMM：权重压缩 4.00×，余弦相似度 0.999866，CPU 提速 1.20×。"
+---
+
+我们上线了第三套新系列：**[mini-quant-compiler：INT8 PTQ 量化编译器实战](/docs/projects/mini-quant-compiler)**。
+
+在 `QuantMLP (128→256→64, B=16)` 上实测：
+- **权重体积**：`192.00 KiB → 48.00 KiB`（**`4.00×` 压缩**）
+- **余弦相似度（vs PyTorch FP32）**：**`0.999866`**（`PASS`）
+- **CPU 平均耗时**：`0.378 ms → 0.314 ms`（**`1.20×`**）

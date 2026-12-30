@@ -17,6 +17,8 @@ import {
   OnlineSoftmaxStateDiagram,
   TransformScheduleDiagram,
   VectorAvx2LaneDiagram,
+  QuantPipelineDiagram,
+  Int8GemmAccumDiagram,
 } from './diagrams';
 import { SeriesCatalog } from './series-catalog';
 
@@ -41,6 +43,8 @@ export function getMDXComponents(components?: MDXComponents) {
     OnlineSoftmaxStateDiagram,
     TransformScheduleDiagram,
     VectorAvx2LaneDiagram,
+    QuantPipelineDiagram,
+    Int8GemmAccumDiagram,
     SeriesCatalog,
     ...components,
   } satisfies MDXComponents;

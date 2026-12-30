@@ -1,0 +1,46 @@
+---
+title: "02 PTQ 校准与 4× 压缩实测"
+description: "不重新训练模型，只跑一遍小批量校准样本就拿到全部激活与权重 scale。"
+---
+
+## 1. 最小可运行代码（`models/export_and_calibrate.py`）
+
+```python
+def sym_scale(arr: np.ndarray) -> float:
+    mx = float(np.max(np.abs(arr)))
+    return mx / 127.0 if mx > 0 else 1.0
+
+def quantize_i8(arr: np.ndarray, scale: float) -> np.ndarray:
+    return np.clip(np.rint(arr / scale), -127, 127).astype(np.int8)
+
+s_x    = sym_scale(x_cal)
+s_w1   = sym_scale(w1)
+s_act1 = sym_scale(h_cal)
+s_w2   = sym_scale(w2)
+```
+
+## 2. 真实输出
+
+```text
+=== PTQ Calibration Summary (QuantMLP 128->256->64) ===
+  s_x=0.031590, s_w1=0.000696, s_act1=0.017952, s_w2=0.000492
+  FP32 weights : 192.00 KiB (196608 B)
+  INT8 weights : 48.00 KiB (49152 B)
+  Compression  : 4.00x
+```
+
+权重矩阵 `W1 (128×256)` + `W2 (256×64)` 共 `49,152` 个参数：FP32 占 **`192.00 KiB`**，INT8 占 **`48.00 KiB`**，严格 **`4.00×` 压缩**！
+
+## 3. 动手练习
+
+1. 如果校准集中恰好混进一个极端离群点（Outlier，比如某个元素突然变成 `50.0` 而其他都在 `[-1, 1]`），会给 `sym_scale` 带来什么灾难？
+2. 工业界怎么缓解这种离群点问题？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：`scale` 会被拉大 50 倍（`50 / 127 ≈ 0.394`），导致正常范围 `[-1, 1]` 里的所有数值全被挤到 `[-2, 2]` 这几个整数格子里，量化分辨率暴跌、精度雪崩！
+- **练习 2**：常见三板斧：① **Percentile / KL 散度截断**（如取 99.99% 分位数作为 `max`）；② **Per-Channel / Per-Group 量化**（每列或每 128 个元素单独一个 `scale`）；③ **SmoothQuant / AWQ**（把激活上的离群倍数等价搬到权重上）。
+
+</Accordion>
+</Accordions>

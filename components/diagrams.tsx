@@ -939,3 +939,67 @@ export function VectorAvx2LaneDiagram() {
     </DiagramFrame>
   );
 }
+
+export function QuantPipelineDiagram() {
+  const nodes = [
+    { top: 'FP32', title: 'QuantMLP 校准', sub: 's = max(|x|) / 127', color: '#2563eb' },
+    { top: 'Quant', title: 'INT8 权重', sub: '192 → 48 KiB (4×)', color: '#16a34a' },
+    { top: 'MLIR', title: 'i8 → i32 GEMM', sub: 'extsi + muli + addi', color: '#ea580c' },
+    { top: 'Rescale', title: 'Dequant + ReLU', sub: 'm = s_x · s_w', color: '#9333ea' },
+    { top: 'Verify', title: 'cosine = 0.99987', sub: 'CPU 1.20× 加速', color: '#dc2626' },
+  ];
+  return (
+    <DiagramFrame title="mini-quant-compiler：对称 per-tensor INT8 PTQ 量化全链路">
+      <svg viewBox="0 0 880 112" className="w-full min-w-[700px] h-auto" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="lc-arr-q" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        {nodes.map((n, i) => {
+          const x = 8 + i * 174;
+          return (
+            <g key={n.title}>
+              <rect x={x} y={14} width={156} height={84} rx={12} className="fill-fd-secondary" stroke={n.color} strokeWidth={2} />
+              <text x={x + 78} y={36} textAnchor="middle" fontSize={11} fontWeight={800} fill={n.color} fontFamily="monospace">{n.top}</text>
+              <text x={x + 78} y={59} textAnchor="middle" fontSize={12.5} fontWeight={700} className="fill-fd-foreground">{n.title}</text>
+              <text x={x + 78} y={81} textAnchor="middle" fontSize={10.5} className="fill-fd-muted-foreground">{n.sub}</text>
+              {i < nodes.length - 1 && (
+                <line x1={x + 156} y1={56} x2={x + 172} y2={56} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-q)" />
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function Int8GemmAccumDiagram() {
+  return (
+    <DiagramFrame title="为什么 INT8 矩阵乘必须用 INT32 累加？（防溢出与精度保护）">
+      <svg viewBox="0 0 820 130" className="w-full min-w-[660px] h-auto" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="lc-arr-qa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        <rect x={16} y={24} width={132} height={80} rx={10} fill="#dbeafe" stroke="#2563eb" strokeWidth={2} />
+        <text x={82} y={56} textAnchor="middle" fontSize={12.5} fontWeight={800} fill="#1e40af" fontFamily="monospace">Xq, Wq : i8</text>
+        <text x={82} y={78} textAnchor="middle" fontSize={10.5} fill="#1e40af">[-127, 127]</text>
+        <line x1={148} y1={64} x2={178} y2={64} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-qa)" />
+        <rect x={182} y={24} width={160} height={80} rx={10} fill="#ffedd5" stroke="#ea580c" strokeWidth={2} />
+        <text x={262} y={54} textAnchor="middle" fontSize={12} fontWeight={800} fill="#9a3412" fontFamily="monospace">arith.extsi</text>
+        <text x={262} y={76} textAnchor="middle" fontSize={10.5} fill="#9a3412">i8 → i32 无损扩位</text>
+        <line x1={342} y1={64} x2={372} y2={64} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-qa)" />
+        <rect x={376} y={24} width={180} height={80} rx={10} fill="#dcfce7" stroke="#16a34a" strokeWidth={2} />
+        <text x={466} y={54} textAnchor="middle" fontSize={12} fontWeight={800} fill="#166534" fontFamily="monospace">muli + addi : i32</text>
+        <text x={466} y={76} textAnchor="middle" fontSize={10.5} fill="#166534">累加器最大 ±2.1×10⁹</text>
+        <line x1={556} y1={64} x2={586} y2={64} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-qa)" />
+        <rect x={590} y={24} width={214} height={80} rx={10} fill="#f3e8ff" stroke="#9333ea" strokeWidth={2} />
+        <text x={697} y={54} textAnchor="middle" fontSize={12} fontWeight={800} fill="#6b21a8" fontFamily="monospace">sitofp × (s_x·s_w)</text>
+        <text x={697} y={76} textAnchor="middle" fontSize={10.5} fill="#6b21a8">+ bias → ReLU → 重定量 i8</text>
+      </svg>
+    </DiagramFrame>
+  );
+}

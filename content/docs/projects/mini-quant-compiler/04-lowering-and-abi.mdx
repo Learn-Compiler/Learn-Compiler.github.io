@@ -1,0 +1,40 @@
+---
+title: "04 降级编译与多类型 MemRef ABI"
+description: "在同一函数签名里同时传入 memref<...xi8> 和 memref<...xf32>，避开 ctypes 类型错配坑。"
+---
+
+## 1. 关键代码（`runtime/verify_quant.py`）
+
+`mlp_int8` 同时接收 **INT8 权重/输入** 和 **FP32 bias/输出**，用工厂函数构造对应类型的 MemRef 描述符即可：
+
+```python
+def make_memref_2d(ctype):
+    class MR2D(ctypes.Structure):
+        _fields_ = [
+            ("allocated", ctypes.POINTER(ctype)),
+            ("aligned", ctypes.POINTER(ctype)),
+            ("offset", ctypes.c_int64),
+            ("sizes", ctypes.c_int64 * 2),
+            ("strides", ctypes.c_int64 * 2),
+        ]
+    return MR2D
+
+MR2DF32 = make_memref_2d(ctypes.c_float)
+MR2DI8  = make_memref_2d(ctypes.c_int8)
+```
+
+注意：**`sizes` 和 `strides` 始终是 `int64_t`（元素个数，不是字节数！）**，无论底层元素是 `i8` 还是 `f32`！
+
+## 2. 动手练习
+
+1. 如果误把 `MR2DI8` 的 `strides` 传成了 `{256 * 1, 1}` 和 `{256 * 4, 4}` 两种，哪一种是对的？
+2. 为什么偏置 `b1`、`b2` 通常保留 `float32` 而不压缩成 `int8`？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：`{256, 1}` 才是对的！MLIR MemRef 描述符里的 `strides` 永远以**元素**为单位，LLVM 降级时会自动按元素类型宽度（`i8 = 1 B`、`f32 = 4 B`）计算字节偏移。
+- **练习 2**：偏置只有 `H + OUT = 320` 个参数（`1.25 KiB`，不到权重体积 `192 KiB` 的 **0.7%**），保留 `float32` 几乎不增加任何存储成本，却能显著提升反量化累加后的输出精度！
+
+</Accordion>
+</Accordions>

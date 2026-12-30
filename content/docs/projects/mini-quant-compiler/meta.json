@@ -1,0 +1,13 @@
+{
+  "title": "mini-quant-compiler：INT8 PTQ 量化编译器实战",
+  "description": "项目实战 · 对称 INT8 校准 + i8×i8→i32 MLIR 降级，实测 4.00× 压缩与 0.99987 余弦相似度",
+  "root": true,
+  "pages": [
+    "index",
+    "01-why-int8-quantization",
+    "02-ptq-calibration",
+    "03-int8-gemm-in-mlir",
+    "04-lowering-and-abi",
+    "05-accuracy-and-perf-report"
+  ]
+}

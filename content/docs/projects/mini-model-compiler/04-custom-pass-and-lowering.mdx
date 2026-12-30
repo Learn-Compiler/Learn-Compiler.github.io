@@ -1,0 +1,117 @@
+---
+title: "04 自定义 C++ Pass 与 TOSA → Linalg"
+description: "链接本机 LLVM/MLIR 19 写出第一个真正可运行的 C++ 优化工具 mini-modelc-opt，并把 TOSA 降级到 Linalg。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+在基础课 [L4](/docs/foundations/mlir-cpp/04-l4-mlir-patterns) 与 [L5](/docs/foundations/mlir-cpp/05-l5-progressive-lowering) 中，我们用手写 C++ 模拟了 `walk()` 和降级。这一课我们**直接链接本机 `/usr/lib/llvm-19`**，编译出一个真正的 MLIR Pass 工具 `mini_modelc_opt`，然后完成从 `TOSA` 到 `Linalg on Tensors` 的关键一跃。
+
+---
+
+## 2. 核心概念与直觉
+
+在 MLIR 里写一个独立 Pass 工具只需要 3 个文件：
+1. `CMakeLists.txt`：`find_package(MLIR REQUIRED CONFIG)`，链接 `MLIROptLib`、`MLIRTosaDialect` 等目标；
+2. `MiniModelPass.cpp`：继承 `mlir::PassWrapper<..., mlir::OperationPass<mlir::func::FuncOp>>`，在 `runOnOperation()` 里调用 `func.walk(...)` 与 `OpBuilder`；
+3. `mini_modelc_opt.cpp`：把需要用到的 Dialect 和 Pass 注册进 `DialectRegistry`，把命令行入口交给 `mlir::MlirOptMain`。
+
+接下来把 `TOSA` 降到 `Linalg` 时，有一个**初学者几乎必踩的坑**：
+- **`--tosa-to-linalg-named`** 负责把 `tosa.matmul`、`tosa.conv2d` 这类“命名算子”降为 `linalg.batch_matmul` / `linalg.conv_2d_nchw_fchw`；
+- **`--tosa-to-linalg`** 负责把 `tosa.add`、`tosa.clamp` 等通用逐元素算子降为 `linalg.generic`；
+- **`--tosa-to-tensor`** 与 **`--tosa-to-arith`** 收尾处理 `reshape` 和常量！
+
+---
+
+## 3. 最小可运行代码
+
+`compiler/mini_opt/MiniModelPass.cpp` 核心实现：
+
+```cpp
+struct MiniModelSummaryPass
+    : public mlir::PassWrapper<MiniModelSummaryPass,
+                               mlir::OperationPass<mlir::func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MiniModelSummaryPass)
+
+  llvm::StringRef getArgument() const final { return "mini-model-summary"; }
+
+  void runOnOperation() override {
+    mlir::func::FuncOp func = getOperation();
+    llvm::StringMap<int64_t> counts;
+    int64_t totalOps = 0, matmulOps = 0;
+
+    func.walk([&](mlir::Operation *op) {
+      if (op == func.getOperation()) return;
+      llvm::StringRef name = op->getName().getStringRef();
+      counts[name]++;
+      totalOps++;
+      if (name == "tosa.matmul") matmulOps++;
+    });
+
+    mlir::OpBuilder builder(func.getContext());
+    func->setAttr("mini_modelc.compiler", builder.getStringAttr("mini-modelc"));
+    func->setAttr("mini_modelc.op_count", builder.getI64IntegerAttr(totalOps));
+    func->setAttr("mini_modelc.matmul_count", builder.getI64IntegerAttr(matmulOps));
+  }
+};
+```
+
+降级到 Linalg 的 Pass Pipeline：
+
+```bash
+mlir-opt-19 artifacts/onnx/02_tosa_opt.mlir   --pass-pipeline="builtin.module(func.func(tosa-to-linalg-named,tosa-to-linalg,tosa-to-tensor,tosa-to-arith))"
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+`03_linalg.mlir`（45 行）核心片段：
+
+```llvm
+#map = affine_map<(d0, d1) -> (0, d1)>
+#map1 = affine_map<(d0, d1) -> (d0, d1)>
+// ...
+%expanded = tensor.expand_shape %arg0 [[0, 1], [2]] output_shape [1, 1, 4]
+    : tensor<1x4xf32> into tensor<1x1x4xf32>
+%cst_3 = arith.constant 0.000000e+00 : f32
+%0 = tensor.empty() : tensor<1x1x8xf32>
+%1 = linalg.fill ins(%cst_3 : f32) outs(%0 : tensor<1x1x8xf32>) -> tensor<1x1x8xf32>
+%2 = linalg.batch_matmul ins(%expanded, %cst_2 : tensor<1x1x4xf32>, tensor<1x4x8xf32>)
+                         outs(%1 : tensor<1x1x8xf32>) -> tensor<1x1x8xf32>
+%collapsed = tensor.collapse_shape %2 [[0, 1], [2]] : tensor<1x1x8xf32> into tensor<1x8xf32>
+%3 = tensor.empty() : tensor<1x8xf32>
+%4 = linalg.generic {indexing_maps = [#map, #map, #map1],
+                     iterator_types = ["parallel", "parallel"]}
+    ins(%collapsed, %cst_1 : tensor<1x8xf32>, tensor<1x8xf32>)
+    outs(%3 : tensor<1x8xf32>) {
+  ^bb0(%in: f32, %in_7: f32, %out: f32):
+    %12 = arith.addf %in, %in_7 : f32
+    linalg.yield %12 : f32
+} -> tensor<1x8xf32>
+```
+
+你看：`tosa.clamp`（ReLU）也被展开成了一个 `linalg.generic`，内部就是 `arith.minimumf` + `arith.maximumf`！这一层正是 **MLIR 做算子融合（Fusion）与分块（Tiling）的黄金位置**。
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1（我们实测踩到的真实报错！）**：如果漏写了 `tosa-to-linalg-named`，`mlir-opt-19` 会直接报错：
+  ```text
+  error: failed to legalize operation 'tosa.matmul'
+  ```
+  记住口诀：**`tosa-to-linalg-named` 必须排在 `tosa-to-linalg` 前面**！
+- **坑 2：`MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID`**：新版 MLIR 每个自定义 Pass 都必须加这个宏，否则 `mlir::PassRegistration` 会编译/链接报错（它就是 L4 学过的无 RTTI 类型身份机制！）。
+- **上游参考**：`mlir/lib/Conversion/TosaToLinalg/TosaToLinalgNamed.cpp` 与 `TosaToLinalg.cpp`。
+
+---
+
+## 6. 动手练习
+
+<Accordions>
+<Accordion title="点击查看练习与参考思路">
+1. 在 `MiniModelPass.cpp` 中增加一条判断：统计 `tosa.clamp` 的数量，并打印一条“检测到 ReLU 激活函数”的提示信息。
+2. 思考：如果把相邻的 `tosa.add` + `tosa.clamp` 对应的两个 `linalg.generic` 融合，需要额外加上哪一个 `mlir-opt-19` 内置 Pass？（提示：`--linalg-fuse-elementwise-ops`）
+</Accordion>
+</Accordions>

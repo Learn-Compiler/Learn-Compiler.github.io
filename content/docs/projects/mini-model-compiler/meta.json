@@ -1,0 +1,15 @@
+{
+  "title": "MLIR 端到端模型编译器实战",
+  "description": "项目实战 · ONNX & PyTorch → TOSA → Linalg → LLVM 原生执行",
+  "root": true,
+  "pages": [
+    "index",
+    "01-architecture-and-setup",
+    "02-onnx-frontend-to-tosa",
+    "03-pytorch-fx-frontend",
+    "04-custom-pass-and-lowering",
+    "05-bufferization-and-loops",
+    "06-llvm-codegen-and-memref-abi",
+    "07-verify-and-next-steps"
+  ]
+}

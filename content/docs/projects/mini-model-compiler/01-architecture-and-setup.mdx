@@ -1,0 +1,109 @@
+---
+title: "01 架构设计与环境准备"
+description: "先选对一个麻雀虽小五脏俱全的模型，搭建可复现的导出、编译与验证工作区。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+学模型编译器最容易栽在两个极端：要么拿一个 `a + b` 太简单、看不出张量计算和内存分配；要么直接上 ResNet-50 / LLaMA，被几万行 IR 淹没。  
+这一课我们选一个**刚好能用肉眼读完每一层 IR** 的真实神经网络：**`MiniMLP`（`Linear(4→8) → ReLU → Linear(8→3)`）**，并把 PyTorch / ONNX / 黄金参考值一次性准备好。
+
+---
+
+## 2. 核心概念与直觉
+
+为什么 `Linear(4→8) → ReLU → Linear(8→3)` 是最适合入门的“教学模型”？
+1. **覆盖核心算子**：矩阵乘（`Gemm` / `matmul`）、偏置加法（`add` + broadcast）、非线性激活（`ReLU` → `tosa.clamp`）。
+2. **覆盖真实权重**：模型包含 4 份真实 float32 权重张量（`fc1.weight`, `fc1.bias`, `fc2.weight`, `fc2.bias`），演示编译器如何处理常量数据（`tosa.const` → `memref.global`）。
+3. **IR 长度极其友好**：整个模型从前端到 `scf.for` 循环只有 **19 ~ 96 行**，你完全可以逐行对照每一层变化！
+
+目录分工也非常清晰：
+
+```text
+labs/01-mini-model-compiler/
+├── Makefile                    # 一键 setup / export / build-opt / compile / verify / cpp-runner
+├── models/export_models.py     # 导出真实 PyTorch state_dict、ONNX 文件与 golden 输出
+├── frontend/
+│   ├── tosa_emitter.py         # 双前端共用的极简 TOSA 文本 IR 发射器
+│   ├── onnx_to_tosa.py         # ONNX GraphProto -> TOSA
+│   └── pytorch_to_tosa.py      # torch.fx GraphModule -> TOSA
+├── compiler/
+│   ├── mini_opt/               # CMake + LLVM 19 编写的自定义 C++ Pass
+│   └── compile_pipeline.py     # 6 阶段渐进式降级驱动，逐层保存 artifacts/*/01~08
+└── runtime/
+    ├── run_and_verify.py       # Python ctypes MemRef ABI 调用与精度对拍
+    └── runner.cpp              # 原生 C++ 调用 libmodel_onnx.so
+```
+
+---
+
+## 3. 最小可运行代码
+
+核心模型与导出逻辑在 `labs/01-mini-model-compiler/models/export_models.py`：
+
+```python
+class MiniMLP(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(4, 8, bias=True)
+        self.relu = nn.ReLU()
+        self.fc2 = nn.Linear(8, 3, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.relu(self.fc1(x)))
+
+torch.manual_seed(42)
+model = MiniMLP().eval()
+x_np = np.array([[0.5, -1.2, 0.8, 1.5]], dtype=np.float32)
+torch.onnx.export(
+    model, torch.from_numpy(x_np), str(onnx_path),
+    input_names=["x"], output_names=["y"], opset_version=17, dynamo=False,
+)
+```
+
+在 WSL 中创建独立 `.venv` 并导出模型：
+
+```bash
+cd labs/01-mini-model-compiler
+make setup
+make export
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+本机运行 `make export` 的实际输出：
+
+```text
+=== Exported MiniMLP ===
+state_dict : /home/kaikai/private/Learn-Compiler.github.io/labs/01-mini-model-compiler/artifacts/mini_mlp_state.pt
+onnx model : /home/kaikai/private/Learn-Compiler.github.io/labs/01-mini-model-compiler/artifacts/mini_mlp.onnx (opset 17)
+ONNX nodes : ["Gemm(['x', 'fc1.weight', 'fc1.bias'] -> ['/fc1/Gemm_output_0'])", "Relu(['/fc1/Gemm_output_0'] -> ['/relu/Relu_output_0'])", "Gemm(['/relu/Relu_output_0', 'fc2.weight', 'fc2.bias'] -> ['y'])"]
+ONNX inits : [('fc1.weight', [8, 4]), ('fc1.bias', [8]), ('fc2.weight', [3, 8]), ('fc2.bias', [3])]
+input      : [[0.5, -1.2000000476837158, 0.800000011920929, 1.5]]
+PyTorch y  : [[0.404461145401001, -0.2213565707206726, 0.3295225501060486]]
+ORT     y  : [[0.404461145401001, -0.2213565856218338, 0.3295225501060486]]
+|PT - ORT| : 1.490e-08
+```
+
+注意 ONNX 导出的 3 个节点：两个 `nn.Linear` 分别被导出为 `Gemm`（默认带 `transB=1`），`fc1.bias` 与 `fc2.bias` 的形状是一维 `[8]` 和 `[3]`。这个小细节会在第 03 课里带来一个非常有趣的发现！
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1：PyTorch 2.9+ 的 `torch.onnx.export` 默认切到了新导出器**：如果不加 `dynamo=False`，有些环境可能会因为缺少 `onnxscript` 报错；本教程显式指定 `dynamo=False` 并使用成熟的 `opset_version=17`，结构最直观。
+- **坑 2：不要把 `.venv/` 和 `artifacts/` 提交进 Git**：仓库根目录 `.gitignore` 已忽略这两类生成物。
+- **上游参考**：MLIR TOSA 规范见 `mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td`。
+
+---
+
+## 6. 动手练习
+
+<Accordions>
+<Accordion title="点击查看练习与参考思路">
+1. 试着在 `export_models.py` 里把输入 `batch_size` 从 `1` 改成 `2`（例如 `np.random.randn(2, 4)`），观察导出后的 ONNX 输入 shape 和后续 `04_bufferized.mlir` 里循环上界的变化。
+2. 参考思路：只需改 `x_np` 为 `(2, 4)`，我们的双前端与 MLIR 流水线全程按静态维度自动适配，无需改任何降级代码！
+</Accordion>
+</Accordions>

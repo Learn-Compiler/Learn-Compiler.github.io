@@ -1,0 +1,98 @@
+---
+title: "07 精度对拍与进阶路线"
+description: "用 Python ctypes 与 C++ 双重验证编译结果与 PyTorch / ONNX Runtime 的一致性，并规划下一步升级路径。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+编译器能生成 `.so` 只是成功了一半——**数值对得上才算真正的编译器**。这一课完成最后一步：用 Python `ctypes` 与 C++ 双端调用原生库，与 PyTorch eager 和 ONNX Runtime 做逐元素对拍，并总结一套可继续演进的路线图。
+
+---
+
+## 2. 最小可运行代码
+
+`runtime/run_and_verify.py` 用 `ctypes.Structure` 镜像 MLIR 的 5 字段结构体：
+
+```python
+class MemRef2DF32(ctypes.Structure):
+    _fields_ = [
+        ("allocated", ctypes.POINTER(ctypes.c_float)),
+        ("aligned", ctypes.POINTER(ctypes.c_float)),
+        ("offset", ctypes.c_int64),
+        ("sizes", ctypes.c_int64 * 2),
+        ("strides", ctypes.c_int64 * 2),
+    ]
+
+lib = ctypes.CDLL(str(so_path))
+fn = lib._mlir_ciface_forward
+fn.argtypes = [ctypes.POINTER(MemRef2DF32), ctypes.POINTER(MemRef2DF32)]
+fn.restype = None
+
+out_desc = MemRef2DF32()
+in_desc = to_memref_2d(x)
+fn(ctypes.byref(out_desc), ctypes.byref(in_desc))
+```
+
+执行全部验证：
+
+```bash
+make -C labs/01-mini-model-compiler verify cpp-runner
+```
+
+---
+
+## 3. 真实输出（验证证据）
+
+```text
+=== Verify [ONNX] (libmodel_onnx.so) ===
+  input   : [[0.5, -1.2000000476837158, 0.800000011920929, 1.5]]
+  MLIR    : [[0.404461145401001, -0.22135654091835022, 0.3295225501060486]]
+  PyTorch : [[0.404461145401001, -0.2213565707206726, 0.3295225501060486]]  (max_abs_err = 2.980e-08)
+  ORT     : [[0.404461145401001, -0.2213565856218338, 0.3295225501060486]]  (max_abs_err = 4.470e-08)
+  Result  : PASS
+
+=== Verify [PyTorch] (libmodel_pytorch.so) ===
+  input   : [[0.5, -1.2000000476837158, 0.800000011920929, 1.5]]
+  MLIR    : [[0.404461145401001, -0.22135654091835022, 0.3295225501060486]]
+  PyTorch : [[0.404461145401001, -0.2213565707206726, 0.3295225501060486]]  (max_abs_err = 2.980e-08)
+  ORT     : [[0.404461145401001, -0.2213565856218338, 0.3295225501060486]]  (max_abs_err = 4.470e-08)
+  Result  : PASS
+
+[C++ runner] output shape = (1, 3), values = [0.404461, -0.221357, 0.329523]
+```
+
+**`2.980e-08`** 是 float32 的机器精度量级（仅差约 1 ULP，来自乘加指令重排与 FMA 差异），两条前端编译出的动态库输出结果**完全一致**！
+
+---
+
+## 4. 全链路常见踩坑速查表
+
+| 阶段 | 常见报错 | 根因与修复 |
+| --- | --- | --- |
+| `01_tosa` | `expected '<{'` | MLIR 19 中 `tosa.const` 属性必须写作 `<{value = dense<...>}>` |
+| `03_linalg` | `failed to legalize 'tosa.matmul'` | 漏掉 `--tosa-to-linalg-named`，且它必须排在 `--tosa-to-linalg` 前 |
+| `04_bufferized` | 边界出现 `strided<[?, ?]>` | 添加 `function-boundary-type-conversion=identity-layout-map` |
+| `06_llvm` → `07_llvmir` | `Dialect 'memref' not found` | 在 `--finalize-memref-to-llvm` 前补上 `--expand-strided-metadata` |
+| `runtime` | 段错误 / 随机值 | 未按 5 字段 `StridedMemRefType` 对齐，或误 `free(aligned)` |
+
+---
+
+## 5. 进阶升级路线（你可以继续往 `mini-modelc` 里加什么）
+
+1. **算子融合**：在 Linalg 层加 `--linalg-fuse-elementwise-ops`，把 `bias + relu` 合并进同一个 `linalg.generic`，消除 `%alloc_2` 中间内存！
+2. **缓冲释放 / 内存池**：接入 `--buffer-deallocation-pipeline` 或改成 caller-allocated 输出，做到零泄漏循环压测。
+3. **支持更多算子**：`Conv2d`（`tosa.conv2d`）、`LayerNorm` / `Softmax`、动态 batch（`tensor<?x4xf32>`）。
+4. **性能优化**：使用 MLIR Transform Dialect 做矩阵乘分块（Tiling）、向量化（`--convert-vector-to-llvm`）与 OpenMP 并行。
+5. **换目标后端**：把 LLVM 目标切换到 RISC-V RVV / GPU（NVVM / ROCDL）——前端一行都不用改！
+
+---
+
+## 6. 动手练习
+
+<Accordions>
+<Accordion title="点击查看最终挑战">
+尝试在 `MiniMLP` 的隐藏层与输出层之间再加一层 `Linear(8→8) + ReLU`，重新运行 `make run`，观察：
+- `mini-modelc-opt` 统计的 `matmul_count` 是否变成 `3`？
+- `libmodel_onnx.so` 的对拍误差是否依然保持在 `1e-7` 以内？
+</Accordion>
+</Accordions>

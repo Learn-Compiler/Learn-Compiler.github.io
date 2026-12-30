@@ -1,0 +1,109 @@
+---
+title: "03 PyTorch 前端：torch.fx 图捕获"
+description: "不经 ONNX 中转，直接用 torch.fx 捕获 PyTorch 计算图并复用同一套 TosaEmitter。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+在真实的 AI 编译器世界里，支持 PyTorch 有两条经典路线：
+1. **经 ONNX 中转**：PyTorch → `.onnx` → `onnx-mlir`；
+2. **直连 PyTorch 计算图**：PyTorch → `torch.fx` / `torch.export` → `torch-mlir`。
+
+这一课我们实现第二条路线的极简版本（`frontend/pytorch_to_tosa.py`），并亲眼验证：**两个完全不同的前端，经过 `--canonicalize` 后竟收敛为完全相同的 19 行 TOSA IR！**
+
+---
+
+## 2. 核心概念与直觉
+
+<FrontendBridgeDiagram />
+
+`torch.fx.symbolic_trace(model)` 会用代理对象（Proxy）跑一遍 `forward`，把 Python 控制流里的操作记录成一张纯净的 DAG（`GraphModule`），节点类型只有几种：
+- `placeholder`：函数输入（对应 `%arg0`）；
+- `call_module`：调用子模块，如 `nn.Linear`、`nn.ReLU`；
+- `call_function`：调用函数算子，如 `torch.add`、`F.relu`；
+- `output`：返回值。
+
+---
+
+## 3. 最小可运行代码
+
+`frontend/pytorch_to_tosa.py` 核心循环：
+
+```python
+gm = symbolic_trace(model)
+em = TosaEmitter(func_name=func_name)
+env: Dict[str, SSAValue] = {}
+
+for node in gm.graph.nodes:
+    if node.op == "placeholder":
+        env[node.name] = em.add_input(tuple(int(d) for d in example_input.shape))
+    elif node.op == "call_module":
+        mod = gm.get_submodule(node.target)
+        x = env[node.args[0].name]
+        if isinstance(mod, nn.Linear):
+            w = mod.weight.detach().numpy().astype(np.float32)
+            b = mod.bias.detach().numpy().astype(np.float32) if mod.bias is not None else None
+            env[node.name] = em.linear(x, w, b)
+        elif isinstance(mod, nn.ReLU):
+            env[node.name] = em.relu(x)
+    elif node.op == "output":
+        outputs = [env[node.args[0].name]]
+```
+
+注意 `em.linear(...)` 直接在发射阶段就把 `bias` reshape 成 `(1, N)` 写进了 `dense<[[...]]>` 常量里，所以比 ONNX 前端少了 2 个 `tosa.reshape` 节点！
+
+---
+
+## 4. 真实输出（验证证据）
+
+对比两条前端刚出来时 `mini_modelc_opt` 的统计：
+
+```text
+# ONNX 前端 (23 行)
+[mini-modelc-opt] @forward: total_ops=18, matmul=2
+  - tosa.const: 4
+  - tosa.reshape: 8
+  - tosa.add: 2
+  - func.return: 1
+  - tosa.clamp: 1
+  - tosa.matmul: 2
+-> 02_tosa_opt.mlir (19 lines)
+
+# PyTorch FX 前端 (21 行)
+[mini-modelc-opt] @forward: total_ops=16, matmul=2
+  - tosa.const: 4
+  - tosa.reshape: 6
+  - tosa.add: 2
+  - func.return: 1
+  - tosa.clamp: 1
+  - tosa.matmul: 2
+-> 02_tosa_opt.mlir (19 lines)
+```
+
+再看一下字节数对比：
+```text
+diff size 02_tosa_opt.mlir: onnx=2463 pt=2463
+diff size 03_linalg.mlir:   onnx=3792 pt=3792
+```
+
+**发生了什么？**  
+`--canonicalize` 自动把 `tosa.reshape(tosa.const)` **常量折叠**进 `dense<...>` 常量本身！无论前面来的是 ONNX 还是 PyTorch，多出来的 2 个 `tosa.reshape` 直接灰飞烟灭，后面的 `Linalg`、`MemRef`、`SCF`、`LLVM` 中后端**一行代码都不用分叉**——这就是 MLIR“多前端统一中后端”的威力！
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1：`torch.fx.symbolic_trace` 不支持数据依赖的动态 `if` 分支**：如果模型里有 `if x.sum() > 0:`，生产环境需要改用 `torch.export` 或 `torch._dynamo`。
+- **坑 2：`torch.load(..., weights_only=True)`**：新版 PyTorch 默认开启安全加载，仅加载 `state_dict` 参数更稳妥。
+- **上游参考**：`torch-mlir` 的 FX 导入器正是沿着 `torch.fx` → `torch` Dialect → `tosa`/`linalg` 的路径演进。
+
+---
+
+## 6. 动手练习
+
+<Accordions>
+<Accordion title="点击查看练习与参考思路">
+1. 为什么在 `02_tosa_opt.mlir` 中，`onnx` 和 `pytorch` 两个文件只有 `mini_modelc.op_count` 属性一个是 `18`、一个是 `16`？
+2. 参考思路：因为 `--mini-model-summary` 写在 `--canonicalize` **前面**运行，统计到了折叠前的算子数。试着把 `compile_pipeline.py` 中的两个 Pass 调换顺序（先 `--canonicalize` 再 `--mini-model-summary`），看看输出是否变成完全一致的 `10` 个或 `14` 个 ops！
+</Accordion>
+</Accordions>

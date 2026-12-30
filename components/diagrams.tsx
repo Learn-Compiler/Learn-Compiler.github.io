@@ -413,3 +413,210 @@ export function LoweringPipelineDiagram() {
     </DiagramFrame>
   );
 }
+
+export function ModelCompilerPipelineDiagram() {
+  const stages = [
+    { top: 'Frontend', title: 'ONNX / PyTorch', sub: 'GraphProto / torch.fx', color: '#ea580c' },
+    { top: '01~02', title: 'TOSA Dialect', sub: '统一高层张量 IR + 自定义 Pass', color: '#2563eb' },
+    { top: '03', title: 'Linalg (Tensor)', sub: 'batch_matmul / generic', color: '#16a34a' },
+    { top: '04', title: 'MemRef', sub: 'One-Shot Bufferize', color: '#9333ea' },
+    { top: '05', title: 'SCF Loops', sub: '显式嵌套 for 循环', color: '#ca8a04' },
+    { top: '06~08', title: 'LLVM IR → .so', sub: 'clang++-19 原生动态库', color: '#dc2626' },
+  ];
+  return (
+    <DiagramFrame title="mini-modelc 端到端渐进式降级流水线（MLIR 19.1.7 实测）">
+      <svg
+        viewBox="0 0 920 118"
+        className="w-full min-w-[740px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker
+            id="lc-arr-mc"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        {stages.map((s, i) => {
+          const x = 8 + i * 152;
+          return (
+            <g key={s.title}>
+              <rect
+                x={x}
+                y={14}
+                width={134}
+                height={90}
+                rx={12}
+                className="fill-fd-secondary"
+                stroke={s.color}
+                strokeWidth={2}
+              />
+              <text
+                x={x + 67}
+                y={36}
+                textAnchor="middle"
+                fontSize={11}
+                fontWeight={800}
+                fill={s.color}
+                fontFamily="monospace"
+              >
+                {s.top}
+              </text>
+              <text
+                x={x + 67}
+                y={60}
+                textAnchor="middle"
+                fontSize={12.5}
+                fontWeight={700}
+                className="fill-fd-foreground"
+              >
+                {s.title}
+              </text>
+              <text
+                x={x + 67}
+                y={82}
+                textAnchor="middle"
+                fontSize={10.5}
+                className="fill-fd-muted-foreground"
+              >
+                {s.sub}
+              </text>
+              {i < stages.length - 1 && (
+                <line
+                  x1={x + 134}
+                  y1={59}
+                  x2={x + 150}
+                  y2={59}
+                  className="stroke-fd-muted-foreground"
+                  strokeWidth={2}
+                  markerEnd="url(#lc-arr-mc)"
+                />
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function FrontendBridgeDiagram() {
+  return (
+    <DiagramFrame title="双前端收敛：ONNX 与 PyTorch 共享同一套 TosaEmitter">
+      <svg
+        viewBox="0 0 780 180"
+        className="w-full min-w-[620px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        <defs>
+          <marker
+            id="lc-arr-fb"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto-start-reverse"
+          >
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        <rect x={20} y={18} width={190} height={60} rx={10} className="fill-fd-secondary" stroke="#ea580c" strokeWidth={2} />
+        <text x={115} y={44} textAnchor="middle" fontSize={13} fontWeight={700} className="fill-fd-foreground">ONNX (.onnx)</text>
+        <text x={115} y={64} textAnchor="middle" fontSize={11} className="fill-fd-muted-foreground">Gemm / Relu / Initializer</text>
+
+        <rect x={20} y={102} width={190} height={60} rx={10} className="fill-fd-secondary" stroke="#2563eb" strokeWidth={2} />
+        <text x={115} y={128} textAnchor="middle" fontSize={13} fontWeight={700} className="fill-fd-foreground">PyTorch (nn.Module)</text>
+        <text x={115} y={148} textAnchor="middle" fontSize={11} className="fill-fd-muted-foreground">torch.fx.symbolic_trace</text>
+
+        <line x1={210} y1={48} x2={278} y2={82} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-fb)" />
+        <line x1={210} y1={132} x2={278} y2={98} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-fb)" />
+
+        <rect x={282} y={50} width={196} height={80} rx={12} className="fill-fd-secondary" stroke="#16a34a" strokeWidth={2} />
+        <text x={380} y={82} textAnchor="middle" fontSize={13} fontWeight={800} className="fill-fd-foreground">TosaEmitter</text>
+        <text x={380} y={102} textAnchor="middle" fontSize={11} className="fill-fd-muted-foreground">01_tosa.mlir</text>
+        <text x={380} y={118} textAnchor="middle" fontSize={10} className="fill-fd-muted-foreground">ONNX 18 ops / PT 16 ops</text>
+
+        <line x1={478} y1={90} x2={546} y2={90} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-fb)" />
+
+        <rect x={550} y={50} width={210} height={80} rx={12} className="fill-fd-secondary" stroke="#9333ea" strokeWidth={2} />
+        <text x={655} y={80} textAnchor="middle" fontSize={13} fontWeight={800} className="fill-fd-foreground">--canonicalize</text>
+        <text x={655} y={101} textAnchor="middle" fontSize={11} className="fill-fd-muted-foreground">折叠冗余 reshape 后</text>
+        <text x={655} y={118} textAnchor="middle" fontSize={11} fontWeight={700} fill="#9333ea">完全收敛为 19 行相同 IR</text>
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function MemRefAbiDiagram() {
+  const fields = [
+    { name: 'allocatedPtr', type: 'float*', desc: '原始 malloc 基址（free 时传它）', color: '#dc2626' },
+    { name: 'alignedPtr', type: 'float*', desc: '对齐后数据起始地址', color: '#ea580c' },
+    { name: 'offset', type: 'int64_t', desc: '逻辑元素偏移（通常为 0）', color: '#ca8a04' },
+    { name: 'sizes[2]', type: 'int64_t[2]', desc: '各维度长度，如 {1, 4}', color: '#16a34a' },
+    { name: 'strides[2]', type: 'int64_t[2]', desc: '行主序步长，如 {4, 1}', color: '#2563eb' },
+  ];
+  return (
+    <DiagramFrame title="MLIR 2D MemRef C 接口描述符（StridedMemRefType<float, 2>）">
+      <svg
+        viewBox="0 0 820 132"
+        className="w-full min-w-[660px] h-auto"
+        xmlns="http://www.w3.org/2000/svg"
+      >
+        {fields.map((f, i) => {
+          const x = 10 + i * 161;
+          return (
+            <g key={f.name}>
+              <rect
+                x={x}
+                y={16}
+                width={153}
+                height={96}
+                rx={10}
+                className="fill-fd-secondary"
+                stroke={f.color}
+                strokeWidth={2}
+              />
+              <text
+                x={x + 76}
+                y={42}
+                textAnchor="middle"
+                fontSize={12.5}
+                fontWeight={800}
+                fill={f.color}
+                fontFamily="monospace"
+              >
+                {f.name}
+              </text>
+              <text
+                x={x + 76}
+                y={64}
+                textAnchor="middle"
+                fontSize={11}
+                fontFamily="monospace"
+                className="fill-fd-foreground"
+              >
+                {f.type}
+              </text>
+              <text
+                x={x + 76}
+                y={90}
+                textAnchor="middle"
+                fontSize={10.2}
+                className="fill-fd-muted-foreground"
+              >
+                {f.desc}
+              </text>
+            </g>
+          );
+        })}
+      </svg>
+    </DiagramFrame>
+  );
+}

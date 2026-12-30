@@ -7,6 +7,9 @@ import {
   LoweringPipelineDiagram,
   NestedIrDiagram,
   ValueHierarchyDiagram,
+  ModelCompilerPipelineDiagram,
+  FrontendBridgeDiagram,
+  MemRefAbiDiagram,
 } from './diagrams';
 import { SeriesCatalog } from './series-catalog';
 
@@ -21,6 +24,9 @@ export function getMDXComponents(components?: MDXComponents) {
     LoweringPipelineDiagram,
     NestedIrDiagram,
     ValueHierarchyDiagram,
+    ModelCompilerPipelineDiagram,
+    FrontendBridgeDiagram,
+    MemRefAbiDiagram,
     SeriesCatalog,
     ...components,
   } satisfies MDXComponents;

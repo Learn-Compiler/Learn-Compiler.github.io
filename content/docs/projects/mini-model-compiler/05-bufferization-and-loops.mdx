@@ -1,0 +1,93 @@
+---
+title: "05 缓冲化与循环生成（MemRef & SCF）"
+description: "揭秘 AI 编译器最核心的分水岭：tensor（不可变值）如何变成 memref（可变内存），再展开为嵌套 for 循环。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+到 `03_linalg.mlir` 为止，IR 里所有的计算对象都还是 **`tensor`**——它是**不可变的数学值**（没有指针、没有 `malloc`、没有原地写）。但真实 CPU 执行必须读写内存地址。  
+这一课通过两步关键降级，带你亲眼看见 **`tensor → memref → scf.for`** 的完整蜕变。
+
+---
+
+## 2. 核心概念与直觉
+
+- **`One-Shot Bufferize`**：把 SSA 值语义的 `tensor<1x8xf32>` 替换为内存语义的 `memref<1x8xf32>`，并把 `tensor.empty()` 变成 `memref.alloc()`、把常量 `arith.constant dense<...>` 提升到模块顶层的 `memref.global`。
+- **`--convert-linalg-to-loops`**：把结构化的 `linalg.batch_matmul` 和 `linalg.generic` 翻译成你一眼就能读懂的 `scf.for` 嵌套循环 + `memref.load` / `memref.store` + `arith.mulf` / `arith.addf`！
+
+> **一个超重要的选项**：`--one-shot-bufferize` 默认会把函数参数转成动态步长类型 `memref<1x4xf32, strided<[?, ?], offset: ?>>`。加上 **`function-boundary-type-conversion=identity-layout-map`** 后，边界类型就变成干净的标准行主序 `memref<1x4xf32>`，后面 C/Python 接口也会清爽很多！
+
+---
+
+## 3. 最小可运行代码
+
+`compiler/compile_pipeline.py` 中的第 4、5 阶段命令：
+
+```bash
+# 阶段 04：Tensor -> MemRef
+mlir-opt-19 artifacts/onnx/03_linalg.mlir   --empty-tensor-to-alloc-tensor   --one-shot-bufferize="bufferize-function-boundaries allow-unknown-ops function-boundary-type-conversion=identity-layout-map"   --convert-bufferization-to-memref   > artifacts/onnx/04_bufferized.mlir
+
+# 阶段 05：Linalg -> SCF Loops
+mlir-opt-19 artifacts/onnx/04_bufferized.mlir   --convert-linalg-to-loops   > artifacts/onnx/05_scf_loops.mlir
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+`04_bufferized.mlir`（47 行）中，权重常量变成了全局内存，计算变成了原地写 `outs(%alloc)`（没有返回值！）：
+
+```llvm
+memref.global "private" constant @__constant_1x4x8xf32 : memref<1x4x8xf32> = dense<[[[...]]]> {alignment = 64 : i64}
+// ...
+func.func @forward(%arg0: memref<1x4xf32>) -> memref<1x3xf32> {
+  %3 = memref.get_global @__constant_1x4x8xf32 : memref<1x4x8xf32>
+  %expand_shape = memref.expand_shape %arg0 [[0, 1], [2]] output_shape [1, 1, 4]
+      : memref<1x4xf32> into memref<1x1x4xf32>
+  %alloc = memref.alloc() {alignment = 64 : i64} : memref<1x1x8xf32>
+  linalg.fill ins(%cst_0 : f32) outs(%alloc : memref<1x1x8xf32>)
+  linalg.batch_matmul ins(%expand_shape, %3 : memref<1x1x4xf32>, memref<1x4x8xf32>)
+                      outs(%alloc : memref<1x1x8xf32>)
+  // ...
+}
+```
+
+`05_scf_loops.mlir`（96 行）中，第一层矩阵乘已经被彻底拆成 4 重 `scf.for` 循环：
+
+```llvm
+scf.for %arg1 = %c0 to %c1 step %c1 {
+  scf.for %arg2 = %c0 to %c1 step %c1 {
+    scf.for %arg3 = %c0 to %c8 step %c1 {
+      scf.for %arg4 = %c0 to %c4 step %c1 {
+        %4 = memref.load %expand_shape[%arg1, %arg2, %arg4] : memref<1x1x4xf32>
+        %5 = memref.load %3[%arg1, %arg4, %arg3] : memref<1x4x8xf32>
+        %6 = memref.load %alloc[%arg1, %arg2, %arg3] : memref<1x1x8xf32>
+        %7 = arith.mulf %4, %5 : f32
+        %8 = arith.addf %6, %7 : f32
+        memref.store %8, %alloc[%arg1, %arg2, %arg3] : memref<1x1x8xf32>
+      }
+    }
+  }
+}
+```
+
+是不是瞬间感觉 MLIR 变得通透无比？那些高深莫测的“模型编译”，到这一步已经完全变成了你大一就会写的嵌套 `for` 循环！
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1：忘记 `--empty-tensor-to-alloc-tensor`**：`tensor.empty()` 只是个占位符，不先转为 `bufferization.alloc_tensor`，Bufferize 就不知道要分配内存。
+- **坑 2：中间缓冲区的内存释放（诚实说明）**：本入门版未接 `--buffer-deallocation-pipeline`，所以 `%alloc`、`%alloc_1`、`%alloc_2`、`%alloc_4` 这些中间层缓冲区没有自动插入 `memref.dealloc`；在长期运行的生产服务中，必须加上缓冲释放 Pass 或改为外部传入预分配内存池（Buffer Reuse）。
+- **上游参考**：`mlir/lib/Dialect/Bufferization/Transforms/OneShotAnalysis.cpp`、`mlir/lib/Dialect/Linalg/Transforms/Loops.cpp`。
+
+---
+
+## 6. 动手练习
+
+<Accordions>
+<Accordion title="点击查看练习与参考思路">
+1. 打开 `artifacts/onnx/05_scf_loops.mlir`，数一数里面一共有几组 `memref.alloc()`？它们各自对应网络中的哪个中间结果？
+2. 参考思路：共有 5 处：`%alloc`（matmul1 输出 `1x1x8`）、`%alloc_1`（bias1 输出 `1x8`）、`%alloc_2`（relu 输出 `1x8`）、`%alloc_4`（matmul2 输出 `1x1x3`）、`%alloc_6`（最终输出 `1x3`）。想一想：如果做了原地优化（In-place），最少需要几块缓冲？
+</Accordion>
+</Accordions>

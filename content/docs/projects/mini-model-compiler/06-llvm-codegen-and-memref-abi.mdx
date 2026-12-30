@@ -1,0 +1,112 @@
+---
+title: "06 LLVM 代码生成与 MemRef C ABI"
+description: "从 SCF 降级到原生 .so，彻底看懂 MLIR 最著名的 5 字段 MemRef 描述符接口。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+很多同学好不容易把模型降级到 `LLVM IR` 并编译成 `.so`，结果一用 C/C++ 或 Python 调用就 **Segmentation Fault**。原因 99% 是同一个：**没搞懂 MLIR 的 MemRef C 接口（ABI）**。这一课把从 `SCF` 到原生动态库的最后几步一次讲透。
+
+---
+
+## 2. 核心概念与直觉
+
+降级到 LLVM IR 前有两个**很容易漏的桥接 Pass**：
+- **`--expand-strided-metadata`**：把 `memref.expand_shape` / `memref.collapse_shape` 拆解为纯粹的指针、偏移与步长算术，否则 `mlir-translate-19` 会报错找不到 `memref` 方言！
+- **`--lower-affine`**：清理隐含的 affine 索引映射算子。
+
+当我们在函数上标记了 `llvm.emit_c_interface`，MLIR 就会额外生成一个 `_mlir_ciface_forward` 包装函数，把每个 2D `memref<MxNxf32>` 打包成如下 5 字段结构体：
+
+<MemRefAbiDiagram />
+
+**注意返回值**：因为 `forward` 返回了一个 `memref<1x3xf32>`，C 接口包装会将其转化为**第一个指针参数 `out`**：
+```cpp
+extern "C" void _mlir_ciface_forward(MemRef2DF32 *out, MemRef2DF32 *in);
+```
+
+---
+
+## 3. 最小可运行代码
+
+从 `05_scf_loops.mlir` 到 `libmodel_onnx.so` 的完整命令：
+
+```bash
+# 阶段 06：SCF / MemRef / Arith / Func / CF -> LLVM Dialect
+mlir-opt-19 artifacts/onnx/05_scf_loops.mlir   --convert-scf-to-cf   --expand-strided-metadata   --lower-affine   --finalize-memref-to-llvm   --convert-arith-to-llvm   --convert-func-to-llvm   --convert-cf-to-llvm   --reconcile-unrealized-casts   > artifacts/onnx/06_llvm.mlir
+
+# 阶段 07：MLIR LLVM Dialect -> 标准 LLVM IR
+mlir-translate-19 --mlir-to-llvmir artifacts/onnx/06_llvm.mlir -o artifacts/onnx/07_model.ll
+
+# 阶段 08：编译为原生 x86_64 共享库
+clang++-19 -O2 -shared -fPIC artifacts/onnx/07_model.ll -o artifacts/onnx/libmodel_onnx.so
+```
+
+C++ 调用端 `runtime/runner.cpp`：
+
+```cpp
+struct MemRef2DF32 {
+  float *allocated;
+  float *aligned;
+  int64_t offset;
+  int64_t sizes[2];
+  int64_t strides[2];
+};
+
+extern "C" void _mlir_ciface_forward(MemRef2DF32 *out, MemRef2DF32 *in);
+
+int main() {
+  float input[4] = {0.5f, -1.2f, 0.8f, 1.5f};
+  MemRef2DF32 in_desc{input, input, 0, {1, 4}, {4, 1}};
+  MemRef2DF32 out_desc{};
+  _mlir_ciface_forward(&out_desc, &in_desc);
+  // 按 out_desc.aligned[out_desc.offset + c * out_desc.strides[1]] 读取结果
+  if (out_desc.allocated) std::free(out_desc.allocated);
+}
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+`07_model.ll`（514 行）第 490 行真实生成的 `_mlir_ciface_forward`：
+
+```llvm
+define void @_mlir_ciface_forward(ptr %0, ptr %1) {
+  %3 = load { ptr, ptr, i64, [2 x i64], [2 x i64] }, ptr %1, align 8
+  %4 = extractvalue { ptr, ptr, i64, [2 x i64], [2 x i64] } %3, 0
+  %5 = extractvalue { ptr, ptr, i64, [2 x i64], [2 x i64] } %3, 1
+  %6 = extractvalue { ptr, ptr, i64, [2 x i64], [2 x i64] } %3, 2
+  %7 = extractvalue { ptr, ptr, i64, [2 x i64], [2 x i64] } %3, 3, 0
+  %8 = extractvalue { ptr, ptr, i64, [2 x i64], [2 x i64] } %3, 3, 1
+  %9 = extractvalue { ptr, ptr, i64, [2 x i64], [2 x i64] } %3, 4, 0
+  %10 = extractvalue { ptr, ptr, i64, [2 x i64], [2 x i64] } %3, 4, 1
+  %11 = call { ptr, ptr, i64, [2 x i64], [2 x i64] } @forward(ptr %4, ptr %5, i64 %6, i64 %7, i64 %8, i64 %9, i64 %10)
+  store { ptr, ptr, i64, [2 x i64], [2 x i64] } %11, ptr %0, align 8
+  ret void
+}
+```
+
+最终生成原生动态库 `libmodel_onnx.so` 仅 **15,352 字节**，零外部运行时依赖（只需要系统 `libc`）！
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1（我们实测踩到的真实报错！）**：如果不加 `--expand-strided-metadata`，`mlir-translate-19` 会直接报错：
+  ```text
+  error: Dialect 'memref' not found for custom op 'memref.expand_shape'
+  ```
+- **坑 2：`clang++-19` 提示 `overriding the module target triple`**：无害警告，因为 MLIR 生成的 `.ll` 默认没有写死 target triple，clang 自动补全为 `x86_64-pc-linux-gnu`。
+- **坑 3：释放堆内存必须 `free(out_desc.allocated)` 而不是 `aligned`**：当分配带 64 字节对齐时，`aligned` 可能比 `allocated` 往后偏移若干字节。
+- **上游参考**：`mlir/include/mlir/ExecutionEngine/CRunnerUtils.h` 中 `StridedMemRefType<T, N>` 定义。
+
+---
+
+## 6. 动手练习
+
+<Accordions>
+<Accordion title="点击查看练习与参考思路">
+1. 用 `nm -D artifacts/onnx/libmodel_onnx.so` 查看动态库导出的符号，对比 `forward` 与 `_mlir_ciface_forward` 两个函数。
+2. 观察 `07_model.ll` 里的 `@llvm.minimum.f32` / `@llvm.maximum.f32`，想想 `tosa.clamp` 经过哪几步才变成了这条 LLVM 内建指令？
+</Accordion>
+</Accordions>

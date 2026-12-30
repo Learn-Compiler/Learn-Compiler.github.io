@@ -1,5 +1,5 @@
 # Learn-Compiler 实验代码总入口
-.PHONY: all run clean
+.PHONY: all run clean modelc
 
 all:
 	$(MAKE) -C 00-mlir-cpp all
@@ -9,3 +9,6 @@ run:
 
 clean:
 	$(MAKE) -C 00-mlir-cpp clean
+
+modelc:
+	$(MAKE) -C 01-mini-model-compiler run

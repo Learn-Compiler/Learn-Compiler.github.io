@@ -1,0 +1,15 @@
+---
+title: "新系列上线：MLIR 端到端模型编译器实战（ONNX & PyTorch → 原生 .so）"
+description: "在 LLVM/MLIR 19.1.7 上从零实现 mini-modelc，双前端收敛到统一 TOSA IR 并完成与 PyTorch / ORT 的数值对拍。"
+---
+
+我们新增了一套「项目实战」教程系列：**[MLIR 端到端模型编译器实战](/docs/projects/mini-model-compiler)**。
+
+这套教程衔接此前的 [MLIR × C++ 基础教程（L0 ~ L5）](/docs/foundations/mlir-cpp)，用一套可一键运行的实验工程 `labs/01-mini-model-compiler/` 完整打通：
+
+- **双前端**：直接解析真实 `.onnx`（`GraphProto`）和真实 PyTorch `nn.Module`（`torch.fx`），共用极简 `TosaEmitter`；
+- **自定义 C++ Pass**：用 CMake 链接本机 LLVM/MLIR 19.1.7 编写 `mini-modelc-opt`，统计并标注 IR；
+- **全链路降级**：`TOSA → Linalg → MemRef → SCF → CF → LLVM Dialect → LLVM IR → 15 KB 原生 .so`；
+- **精度对拍**：Python `ctypes` 与 C++ `runner.cpp` 直接按 MemRef 5 字段 ABI 调用，实测与 PyTorch / ONNX Runtime 最大误差仅 `2.980e-08` / `4.470e-08`！
+
+由于站点首页与 `/docs` 总览已接入 `root: true` 自动发现机制，此次新增整套教程**没有修改任何首页路由代码**。

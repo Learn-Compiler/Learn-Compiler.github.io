@@ -1,0 +1,57 @@
+---
+title: "MLIR 端到端模型编译器实战总览"
+description: "从零手写 mini-modelc：编译真实 ONNX 与 PyTorch 模型为原生动态库并与官方推理框架精度对拍。"
+---
+
+> **前置知识**：建议先过一遍基础必修 [MLIR × C++ 基础教程（L0 ~ L5）](/docs/foundations/mlir-cpp)，理解 `Operation`、`OperationPass`、`walk()`、`tensor` 与 Progressive Lowering 等核心概念。  
+> **实测环境**：Ubuntu WSL · **LLVM/MLIR 19.1.7**（`/usr/lib/llvm-19`）· Python 3.10 + CPU 版 `torch` / `onnx` / `onnxruntime` / `numpy`。  
+> **完整源码**：仓库 `labs/01-mini-model-compiler/`，包含导出脚本、双前端、自定义 C++ MLIR Pass、渐进式降级驱动与 Python / C++ 双调用验证器。
+
+---
+
+## 一、我们要亲手造出什么？
+
+很多人学完 MLIR 语法后，依然觉得“它好像和真正的 PyTorch / ONNX 模型隔着十万八千里”。这个项目用**不到 500 行可读代码**把整条链路打通：
+
+<ModelCompilerPipelineDiagram />
+
+它不是“玩具模拟器”，而是货真价实跑在 **LLVM/MLIR 19.1.7** 上的端到端编译器：
+- 输入真实的 **PyTorch `nn.Module`** 和真实的 **`.onnx`（opset 17）文件**；
+- 两条前端共享同一个 **`TosaEmitter`**，发射合法的 **MLIR TOSA Dialect**；
+- 用 C++（CMake + LLVM 19）编写自定义 Pass **`mini-modelc-opt`** 统计并标注算子；
+- 经 **`TOSA → Linalg → MemRef → SCF → CF → LLVM Dialect → LLVM IR`** 编译成 **15 KB 原生动态库 `libmodel_*.so`**；
+- 在 Python（`ctypes`）和 C++（`runner.cpp`）中按 **MemRef C ABI** 直接调用，与 PyTorch eager 和 ONNX Runtime 对拍，误差仅 **`2.98e-8` / `4.47e-8`**！
+
+---
+
+## 二、课程路线图（7 课打通前中后端）
+
+| 章节 | 核心主题 | 对应源码 |
+| --- | --- | --- |
+| [01 架构设计与环境准备](/docs/projects/mini-model-compiler/01-architecture-and-setup) | 目标模型 `MiniMLP`、多层 IR 职责划分、导出真实 `.onnx` 与 golden 数据 | `models/export_models.py`、`Makefile` |
+| [02 ONNX 前端：Protobuf 到 TOSA](/docs/projects/mini-model-compiler/02-onnx-frontend-to-tosa) | 拆解 `GraphProto` / `initializer` / `Gemm` / `Relu`，手写 `TosaEmitter` | `frontend/tosa_emitter.py`、`onnx_to_tosa.py` |
+| [03 PyTorch 前端：torch.fx 图捕获](/docs/projects/mini-model-compiler/03-pytorch-fx-frontend) | `symbolic_trace` 捕获真实计算图，与 ONNX 共享后端，看 `--canonicalize` 如何消除差异 | `frontend/pytorch_to_tosa.py` |
+| [04 自定义 C++ Pass 与 TOSA → Linalg](/docs/projects/mini-model-compiler/04-custom-pass-and-lowering) | 用 MLIR 19 C++ API 写 `mini-modelc-opt`，以及 `tosa-to-linalg-named` 关键坑点 | `compiler/mini_opt/*`、`compile_pipeline.py` |
+| [05 缓冲化与循环生成（MemRef & SCF）](/docs/projects/mini-model-compiler/05-bufferization-and-loops) | `tensor` 值语义如何变 `memref` 内存语义：`One-Shot Bufferize` 与显式 `scf.for` | `artifacts/*/04_bufferized.mlir`、`05_scf_loops.mlir` |
+| [06 LLVM 代码生成与 MemRef C ABI](/docs/projects/mini-model-compiler/06-llvm-codegen-and-memref-abi) | 生成 `.ll` 与 `.so`，逐字段拆解 `_mlir_ciface_forward` 的 5 字段描述符 | `runtime/runner.cpp`、`artifacts/*/07_model.ll` |
+| [07 精度对拍与进阶路线](/docs/projects/mini-model-compiler/07-verify-and-next-steps) | Python `ctypes` 与 C++ 调用验证、误差分析、常见坑点总表与下一步升级方向 | `runtime/run_and_verify.py` |
+
+---
+
+## 三、一键跑通（TL;DR）
+
+```bash
+cd labs/01-mini-model-compiler
+make setup   # 首次创建 .venv 并安装 CPU 版 numpy / onnx / onnxruntime / torch
+make run     # 导出模型 -> 编译 C++ Pass -> 编译 ONNX & PyTorch -> 精度对拍 -> 运行 C++ runner
+```
+
+最终实测结果：
+
+```text
+=== Verify [ONNX] (libmodel_onnx.so) ===
+  MLIR    : [[0.404461145401001, -0.22135654091835022, 0.3295225501060486]]
+  PyTorch : [[0.404461145401001, -0.2213565707206726, 0.3295225501060486]]  (max_abs_err = 2.980e-08)
+  ORT     : [[0.404461145401001, -0.2213565856218338, 0.3295225501060486]]  (max_abs_err = 4.470e-08)
+  Result  : PASS
+```

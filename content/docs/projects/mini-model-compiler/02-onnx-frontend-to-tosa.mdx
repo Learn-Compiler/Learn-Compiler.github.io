@@ -1,0 +1,114 @@
+---
+title: "02 ONNX 前端：Protobuf 到 TOSA"
+description: "零黑盒拆解真实 .onnx 文件，通过自写 TosaEmitter 发射合法 MLIR 19 TOSA IR。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+很多初学者觉得“ONNX 转 MLIR 必须先编一个几小时的 `onnx-mlir`”。其实对于常见静态图模型，ONNX 本质就是一个 **topologically sorted 的 Protobuf 计算图**。这一课我们直接用约 100 行的 `tosa_emitter.py` + 100 行的 `onnx_to_tosa.py`，亲手把 `mini_mlp.onnx` 翻译成合法的 **MLIR 19 TOSA Dialect**。
+
+---
+
+## 2. 核心概念与直觉
+
+在 ONNX 的 `graph` 对象里，只需要关心 4 个字段：
+- `graph.input`：模型输入张量与静态 shape；
+- `graph.initializer`：训练好的权重常量（用 `onnx.numpy_helper.to_array` 转成 NumPy 数组）；
+- `graph.node`：按执行顺序排好的算子列表（如 `Gemm`、`Relu`）；
+- `graph.output`：模型最终返回值。
+
+为什么要发射到 **TOSA（Tensor Operator Set Architecture）** 方言？
+- 它是 MLIR 官方自带的**硬件无关高层张量 IR**；
+- `tosa.matmul`、`tosa.add`、`tosa.clamp` 与常见神经网络算子一一对应；
+- 最关键的是：MLIR 19 自带完备的 `TOSA → Linalg → MemRef → SCF → LLVM` 降级链！
+
+> **一个 MLIR 19 的重要细节**：`tosa.matmul` 要求操作数是 **3D** 张量（`NxHxC` × `NxCxW` → `NxHxW`）。因此发射 2D 矩阵乘时，我们需要先用 `tosa.reshape` 升维到 `[1, M, K]` 和 `[1, K, N]`，算完再 `reshape` 回 `[M, N]`。
+
+---
+
+## 3. 最小可运行代码
+
+`frontend/tosa_emitter.py` 中的 `matmul_2d` 与 `relu`：
+
+```python
+def matmul_2d(self, a: SSAValue, b: SSAValue) -> SSAValue:
+    m, k1 = a.shape
+    k2, n = b.shape
+    a3 = self.reshape(a, (1, m, k1))
+    b3 = self.reshape(b, (1, k2, n))
+    c3 = SSAValue(name=self._fresh(), shape=(1, m, n), elem=a.elem)
+    self._lines.append(
+        f"    {c3.name} = tosa.matmul {a3.name}, {b3.name} : "
+        f"({a3.mlir_type}, {b3.mlir_type}) -> {c3.mlir_type}"
+    )
+    return self.reshape(c3, (m, n))
+
+def relu(self, x: SSAValue) -> SSAValue:
+    out = SSAValue(name=self._fresh(), shape=x.shape, elem=x.elem)
+    self._lines.append(
+        f"    {out.name} = tosa.clamp {x.name} "
+        f"{{max_fp = 3.40282347e+38 : f32, max_int = 2147483647 : i64, "
+        f"min_fp = 0.0 : f32, min_int = 0 : i64}} : ({x.mlir_type}) -> {out.mlir_type}"
+    )
+    return out
+```
+
+`frontend/onnx_to_tosa.py` 处理 `Gemm` 时特别注意 `transB`：PyTorch 导出的 `nn.Linear` 权重形状是 `[out, in]`（即 `[8, 4]`），所以 `Gemm` 会带属性 `transB = 1`，我们在前端直接做编译期转置 `inits[b_name].T.copy()`，避免运行时多做一次转置算子！
+
+```python
+if op == "Gemm":
+    trans_b = _get_attr(node, "transB", 0)
+    a = get_val(node.input[0])
+    b_name = node.input[1]
+    b = em.const(inits[b_name].T.copy()) if trans_b else get_val(b_name)
+    y = em.matmul_2d(a, b)
+    if len(node.input) >= 3 and node.input[2]:
+        y = em.add(y, get_val(node.input[2]))
+    env[node.output[0]] = y
+```
+
+---
+
+## 4. 真实输出（验证证据）
+
+`00_from_onnx.mlir`（23 行，这里保留完整结构并略写部分浮点常量）：
+
+```llvm
+// Generated from ONNX: mini_mlp.onnx
+module {
+  func.func @forward(%arg0: tensor<1x4xf32>) -> tensor<1x3xf32> attributes {llvm.emit_c_interface} {
+    %0 = "tosa.const"() <{value = dense<[[...]]> : tensor<4x8xf32>}> : () -> tensor<4x8xf32>
+    %1 = tosa.reshape %arg0 {new_shape = array<i64: 1, 1, 4>} : (tensor<1x4xf32>) -> tensor<1x1x4xf32>
+    %2 = tosa.reshape %0 {new_shape = array<i64: 1, 4, 8>} : (tensor<4x8xf32>) -> tensor<1x4x8xf32>
+    %3 = tosa.matmul %1, %2 : (tensor<1x1x4xf32>, tensor<1x4x8xf32>) -> tensor<1x1x8xf32>
+    %4 = tosa.reshape %3 {new_shape = array<i64: 1, 8>} : (tensor<1x1x8xf32>) -> tensor<1x8xf32>
+    %5 = "tosa.const"() <{value = dense<[...] > : tensor<8xf32>}> : () -> tensor<8xf32>
+    %6 = tosa.reshape %5 {new_shape = array<i64: 1, 8>} : (tensor<8xf32>) -> tensor<1x8xf32>
+    %7 = tosa.add %4, %6 : (tensor<1x8xf32>, tensor<1x8xf32>) -> tensor<1x8xf32>
+    %8 = tosa.clamp %7 {max_fp = 3.40282347e+38 : f32, max_int = 2147483647 : i64, min_fp = 0.0 : f32, min_int = 0 : i64} : (tensor<1x8xf32>) -> tensor<1x8xf32>
+    // ... 第二层 Gemm 类似 ...
+    return %16 : tensor<1x3xf32>
+  }
+}
+```
+
+注意函数签名上的 `attributes {llvm.emit_c_interface}`——正是这一个属性，让 MLIR 在降级到 LLVM 时自动为我们生成 C 友好的 `_mlir_ciface_forward` 入口函数（第 06 课会逐行拆解）。
+
+---
+
+## 5. 常见坑 & 上游源码落点
+
+- **坑 1：MLIR 19 的 `tosa.const` 属性语法**：在 MLIR 19 中，`value` 是 Op Property，通用形式需要用尖括号 `<{value = dense<...>}>` 而不是 `{value = ...}`。
+- **坑 2：浮点字面量必须带小数点或指数**：写成 `0` 会报类型错误，必须写成 `0.0` 或 `0.000000e+00`。
+- **上游参考**：`onnx-mlir` 的前端转换思路位于 `src/Conversion/ONNXToKrnl/`；MLIR TOSA `matmul` 定义在 `mlir/include/mlir/Dialect/Tosa/IR/TosaOps.td`。
+
+---
+
+## 6. 动手练习
+
+<Accordions>
+<Accordion title="点击查看练习与参考思路">
+1. 如果某个 ONNX 模型没有 `bias`（`Gemm` 只有 2 个输入），我们的代码会怎么处理？
+2. 尝试给 `onnx_to_tosa.py` 加上 `Sigmoid` 支持（提示：MLIR TOSA 中有 `tosa.sigmoid`）。
+</Accordion>
+</Accordions>

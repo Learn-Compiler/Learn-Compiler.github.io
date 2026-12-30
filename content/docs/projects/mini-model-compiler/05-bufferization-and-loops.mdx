@@ -85,9 +85,22 @@ scf.for %arg1 = %c0 to %c1 step %c1 {
 
 ## 6. 动手练习
 
-<Accordions>
-<Accordion title="点击查看练习与参考思路">
 1. 打开 `artifacts/onnx/05_scf_loops.mlir`，数一数里面一共有几组 `memref.alloc()`？它们各自对应网络中的哪个中间结果？
-2. 参考思路：共有 5 处：`%alloc`（matmul1 输出 `1x1x8`）、`%alloc_1`（bias1 输出 `1x8`）、`%alloc_2`（relu 输出 `1x8`）、`%alloc_4`（matmul2 输出 `1x1x3`）、`%alloc_6`（最终输出 `1x3`）。想一想：如果做了原地优化（In-place），最少需要几块缓冲？
+2. 如果对这个 2 层 MLP 做**缓冲复用 / 原地优化（In-place）**，理论上最少需要几块中间/输出缓冲？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：共有 **5 处** `memref.alloc()`：
+  1. `%alloc`：`memref<1x1x8xf32>` —— 第一层 `batch_matmul` 输出；
+  2. `%alloc_1`：`memref<1x8xf32>` —— 第一层 `bias add` 输出；
+  3. `%alloc_2`：`memref<1x8xf32>` —— `ReLU`（`clamp`）输出；
+  4. `%alloc_4`：`memref<1x1x3xf32>` —— 第二层 `batch_matmul` 输出；
+  5. `%alloc_6`：`memref<1x3xf32>` —— 第二层 `bias add` 最终输出（被 `return` 返回）。
+- **练习 2**：最少只需要 **2 块**（实际上 `1x8` 和 `1x3` 可以做到 **1 块最大 8 个 float 的 scratch + 1 块输出**）：
+  - `%alloc`（`1x1x8`）与 `%alloc_1` / `%alloc_2`（`1x8`）元素总数都是 8，可以完全**原地复用同一块缓冲区**；
+  - 第二层同理，`%alloc_4`（`1x1x3`）与 `%alloc_6`（`1x3`）也可以原地复用同一块输出缓冲。
+  - 这也解释了为什么算子融合（上一课的练习 2）+ Buffer Reuse 能大幅降低端侧推理的内存峰值！
+
 </Accordion>
 </Accordions>

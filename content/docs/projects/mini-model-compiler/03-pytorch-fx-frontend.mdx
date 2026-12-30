@@ -101,9 +101,25 @@ diff size 03_linalg.mlir:   onnx=3792 pt=3792
 
 ## 6. 动手练习
 
+1. 为什么在 `02_tosa_opt.mlir` 中，ONNX 和 PyTorch 两个文件只有 `mini_modelc.op_count` 属性一个是 `18`、一个是 `16`？
+2. 把 `compiler/compile_pipeline.py` 中 `02_tosa_opt` 阶段的 Pass 顺序调换（先 `--canonicalize` 再 `--mini-model-summary`），预测并验证两个前端输出的算子统计会变成多少。
+
 <Accordions>
-<Accordion title="点击查看练习与参考思路">
-1. 为什么在 `02_tosa_opt.mlir` 中，`onnx` 和 `pytorch` 两个文件只有 `mini_modelc.op_count` 属性一个是 `18`、一个是 `16`？
-2. 参考思路：因为 `--mini-model-summary` 写在 `--canonicalize` **前面**运行，统计到了折叠前的算子数。试着把 `compile_pipeline.py` 中的两个 Pass 调换顺序（先 `--canonicalize` 再 `--mini-model-summary`），看看输出是否变成完全一致的 `10` 个或 `14` 个 ops！
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：因为 `--mini-model-summary` 排在 `--canonicalize` **之前**执行，它统计到的是折叠前的算子数：ONNX 多出来的 2 个正是 1D `bias` 常量（`tensor<8xf32>` / `tensor<3xf32>`）转 2D 所需的 2 条 `tosa.reshape`；而 `--canonicalize` 执行时把这 2 条常量 reshape 直接折叠进了 `dense<...>`，所以正文 IR 完全一致（均为 19 行、2,463 字节）。
+- **练习 2**：本机实测调换为 `--canonicalize --mini-model-summary` 后，**两条前端的输出完全一模一样**：
+  ```text
+  # ONNX & PyTorch 输出完全一致
+  [mini-modelc-opt] @forward: total_ops=14, matmul=2
+    - tosa.const: 4
+    - tosa.reshape: 4
+    - tosa.add: 2
+    - func.return: 1
+    - tosa.clamp: 1
+    - tosa.matmul: 2
+  ```
+  连 `tosa.reshape` 也从 8 / 6 统一降到了 **4**（分别是两层输入与输出的 2D ↔ 3D 转换），两份 `02_tosa_opt.mlir` 可以做到逐字节相等！
+
 </Accordion>
 </Accordions>

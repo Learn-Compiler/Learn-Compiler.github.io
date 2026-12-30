@@ -104,9 +104,28 @@ define void @_mlir_ciface_forward(ptr %0, ptr %1) {
 
 ## 6. 动手练习
 
+1. 运行 `nm -D --defined-only artifacts/onnx/libmodel_onnx.so`，对比导出的 `forward` 与 `_mlir_ciface_forward` 两个符号。
+2. 观察 `artifacts/onnx/07_model.ll` 里的 `@llvm.minimum.f32` / `@llvm.maximum.f32`，写出 `tosa.clamp` 到这两条 LLVM 内建指令的完整演变路径。
+
 <Accordions>
-<Accordion title="点击查看练习与参考思路">
-1. 用 `nm -D artifacts/onnx/libmodel_onnx.so` 查看动态库导出的符号，对比 `forward` 与 `_mlir_ciface_forward` 两个函数。
-2. 观察 `07_model.ll` 里的 `@llvm.minimum.f32` / `@llvm.maximum.f32`，想想 `tosa.clamp` 经过哪几步才变成了这条 LLVM 内建指令？
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：本机实测输出：
+  ```text
+  00000000000016c0 T _mlir_ciface_forward
+  0000000000001120 T forward
+  ```
+  - `forward` 是 MLIR 默认展开的底层签名，把 2D MemRef 拆成 7 个标量参数（`ptr, ptr, i64, i64, i64, i64, i64`）并按值返回结构体，C/Python 手写调用极易出错；
+  - `_mlir_ciface_forward` 是 `llvm.emit_c_interface` 自动生成的 C 包装层，只接收 2 个结构体指针 `(MemRef2DF32 *out, MemRef2DF32 *in)`，跨语言调用安全又简洁。
+- **练习 2**：完整 4 步演变路径：
+  1. `01_tosa.mlir`：`tosa.clamp {min_fp = 0.0, max_fp = 3.40282347e+38}`
+  2. `03_linalg.mlir`：`linalg.generic` 内部展开为 `arith.minimumf` + `arith.maximumf`
+  3. `06_llvm.mlir`：`--convert-arith-to-llvm` 将其降为 `llvm.intr.minimum` / `llvm.intr.maximum`
+  4. `07_model.ll`（第 267~268 行）：`mlir-translate-19` 输出标准 LLVM 内建函数调用：
+     ```llvm
+     %198 = call float @llvm.minimum.f32(float %197, float 0x47EFFFFFE0000000)
+     %199 = call float @llvm.maximum.f32(float %198, float 0.000000e+00)
+     ```
+
 </Accordion>
 </Accordions>

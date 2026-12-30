@@ -109,9 +109,35 @@ mlir-opt-19 artifacts/onnx/02_tosa_opt.mlir   --pass-pipeline="builtin.module(fu
 
 ## 6. 动手练习
 
+1. 在 `compiler/mini_opt/MiniModelPass.cpp` 中增加一条统计：记录 `tosa.clamp` 的数量，当数量大于 `0` 时打印一条提示“检测到 ReLU/Clamp 激活函数”。
+2. 在 `03_linalg.mlir` 上运行 `mlir-opt-19 --linalg-fuse-elementwise-ops`，验证相邻的 `bias add` 与 `relu` 对应的 `linalg.generic` 数量变化。
+
 <Accordions>
-<Accordion title="点击查看练习与参考思路">
-1. 在 `MiniModelPass.cpp` 中增加一条判断：统计 `tosa.clamp` 的数量，并打印一条“检测到 ReLU 激活函数”的提示信息。
-2. 思考：如果把相邻的 `tosa.add` + `tosa.clamp` 对应的两个 `linalg.generic` 融合，需要额外加上哪一个 `mlir-opt-19` 内置 Pass？（提示：`--linalg-fuse-elementwise-ops`）
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：在 `runOnOperation()` 的 `func.walk` 中追加计数并打印即可：
+  ```cpp
+  int64_t clampOps = 0;
+  func.walk([&](mlir::Operation *op) {
+    if (op == func.getOperation()) return;
+    llvm::StringRef name = op->getName().getStringRef();
+    counts[name]++;
+    totalOps++;
+    if (name == "tosa.matmul") matmulOps++;
+    if (name == "tosa.clamp") clampOps++;
+  });
+  if (clampOps > 0) {
+    llvm::errs() << "[mini-modelc-opt] 检测到 " << clampOps
+                 << " 个 Clamp/ReLU 激活函数
+";
+  }
+  ```
+  重新执行 `make build-opt` 即可生效。
+- **练习 2**：本机实测运行：
+  ```bash
+  mlir-opt-19 artifacts/onnx/03_linalg.mlir --linalg-fuse-elementwise-ops
+  ```
+  返回码为 `0`，IR 中的 `linalg.generic` 数量从 **`3` 个减少到 `2` 个**——第一层的 `bias add` 与 `relu`（`minimumf` + `maximumf`）被自动融合成了同一个循环体，省掉了中间结果张量的往返！
+
 </Accordion>
 </Accordions>

@@ -89,10 +89,34 @@ make -C labs/01-mini-model-compiler verify cpp-runner
 
 ## 6. 动手练习
 
+最终挑战：在 `models/export_models.py` 的 `MiniMLP` 中间再加一层 `Linear(8→8) + ReLU`（变成 3 层 MLP），重新运行 `make run`，检查：
+1. `mini-modelc-opt` 统计的 `matmul_count` 与 `clamp` 数量各变成了多少？
+2. `libmodel_onnx.so` 与 `libmodel_pytorch.so` 的对拍误差是否依然保持在 `1e-7` 量级？
+
 <Accordions>
-<Accordion title="点击查看最终挑战">
-尝试在 `MiniMLP` 的隐藏层与输出层之间再加一层 `Linear(8→8) + ReLU`，重新运行 `make run`，观察：
-- `mini-modelc-opt` 统计的 `matmul_count` 是否变成 `3`？
-- `libmodel_onnx.so` 的对拍误差是否依然保持在 `1e-7` 以内？
+<Accordion title="点击查看参考答案">
+
+只需在 `MiniMLP` 中增加 `self.fc_mid = nn.Linear(8, 8, bias=True)` 与 `self.relu_mid = nn.ReLU()`，并在 `forward` 中调用：
+
+```python
+class MiniMLP(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(4, 8, bias=True)
+        self.relu = nn.ReLU()
+        self.fc_mid = nn.Linear(8, 8, bias=True)
+        self.relu_mid = nn.ReLU()
+        self.fc2 = nn.Linear(8, 3, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.relu(self.fc1(x))
+        x = self.relu_mid(self.fc_mid(x))
+        return self.fc2(x)
+```
+
+重新运行 `make run`（双前端、Pass 和降级脚本均**无需改动**）后：
+1. `mini-modelc-opt` 统计会变为 **`matmul=3`**、`tosa.clamp: 2`、`tosa.add: 3`、`tosa.const: 6`；
+2. 两条前端依然编译为原生 `.so`，并与 PyTorch / ONNX Runtime 保持 **`max_abs_err` 在 `1e-7` 以内（PASS）**（因为只是多了一组 float32 乘加，误差仍处于约 1~2 ULP 机器精度范围）。
+
 </Accordion>
 </Accordions>

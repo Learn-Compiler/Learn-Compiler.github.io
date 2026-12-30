@@ -101,9 +101,17 @@ ORT     y  : [[0.404461145401001, -0.2213565856218338, 0.3295225501060486]]
 
 ## 6. 动手练习
 
+1. 试着在 `models/export_models.py` 里把输入 `batch_size` 从 `1` 改成 `2`（例如 `x_np = np.random.default_rng(0).standard_normal((2, 4)).astype(np.float32)`），重新导出并运行 `make run`，观察 ONNX 输入 shape 和 `05_scf_loops.mlir` 中循环上界的变化。
+2. 思考：为什么 `export_models.py` 导出时要调用 `model.eval()`，而且 `MiniMLP` 虽然没有 Dropout/BatchNorm 也保留了这个习惯？
+
 <Accordions>
-<Accordion title="点击查看练习与参考思路">
-1. 试着在 `export_models.py` 里把输入 `batch_size` 从 `1` 改成 `2`（例如 `np.random.randn(2, 4)`），观察导出后的 ONNX 输入 shape 和后续 `04_bufferized.mlir` 里循环上界的变化。
-2. 参考思路：只需改 `x_np` 为 `(2, 4)`，我们的双前端与 MLIR 流水线全程按静态维度自动适配，无需改任何降级代码！
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：只需要改 `export_models.py` 里的 `x_np` 为形状 `(2, 4)`（同步把 `runtime/runner.cpp` 里的 `input[8]` 和 `sizes = {2, 4}`、`strides = {4, 1}` 改掉）：
+  - `mini_mlp.onnx` 的输入 shape 自动变为 `(2, 4)`，输出变为 `(2, 3)`；
+  - `02_tosa_opt.mlir` 中 `tosa.matmul` 变为 `(tensor<1x2x4xf32>, tensor<1x4x8xf32>) -> tensor<1x2x8xf32>`；
+  - `05_scf_loops.mlir` 中第二层循环 `scf.for %arg2 = %c0 to %c1` 会自动变成 `%c0 to %c2`，整个前端与降级流水线无需改任何转换代码！
+- **练习 2**：`model.eval()` 会把 `Dropout`、`BatchNorm` 等算子切换到推理模式（关闭随机丢弃、使用 running mean/var）。在模型编译器前端里养成固定调用 `.eval()` 的习惯，可以防止以后往模型里加归一化或正则化层时，导出结果与推理框架对不上。
+
 </Accordion>
 </Accordions>

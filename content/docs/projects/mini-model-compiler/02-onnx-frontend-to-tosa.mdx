@@ -106,9 +106,34 @@ module {
 
 ## 6. 动手练习
 
+1. 如果某个 ONNX 模型里的 `Gemm` **没有 `bias`**（也就是 `node.input` 只有 `A` 和 `B` 两个输入，或第 3 个输入是空字符串 `""`），当前 `onnx_to_tosa.py` 会怎么处理？
+2. 试着给 `frontend/tosa_emitter.py` 和 `frontend/onnx_to_tosa.py` 加上 `Sigmoid` 算子支持（提示：MLIR TOSA 中有原生 `tosa.sigmoid`）。
+
 <Accordions>
-<Accordion title="点击查看练习与参考思路">
-1. 如果某个 ONNX 模型没有 `bias`（`Gemm` 只有 2 个输入），我们的代码会怎么处理？
-2. 尝试给 `onnx_to_tosa.py` 加上 `Sigmoid` 支持（提示：MLIR TOSA 中有 `tosa.sigmoid`）。
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：`onnx_to_tosa.py` 里已经做了显式判空：
+  ```python
+  if len(node.input) >= 3 and node.input[2]:
+      c = get_val(node.input[2])
+      y = em.add(y, c)
+  ```
+  所以没有 `bias`（或者可选输入为空字符串 `""`）时，它会直接跳过 `em.add(...)`，把 `tosa.matmul` 的结果作为该层输出，不会越界或报错。
+- **练习 2**：在 `tosa_emitter.py` 新增 `sigmoid` 方法，并在 `onnx_to_tosa.py` 增加一个 `elif` 分支即可：
+  ```python
+  # frontend/tosa_emitter.py
+  def sigmoid(self, x: SSAValue) -> SSAValue:
+      out = SSAValue(name=self._fresh(), shape=x.shape, elem=x.elem)
+      self._lines.append(
+          f"    {out.name} = tosa.sigmoid {x.name} : ({x.mlir_type}) -> {out.mlir_type}"
+      )
+      return out
+
+  # frontend/onnx_to_tosa.py
+  elif op == "Sigmoid":
+      env[node.output[0]] = em.sigmoid(get_val(node.input[0]))
+  ```
+  而且 MLIR 19 的 `--tosa-to-linalg` 原生支持把 `tosa.sigmoid` 降级为 `math.exp` + `arith.divf`（记得在后续 LLVM 降级阶段按需加上 `--convert-math-to-llvm`）。
+
 </Accordion>
 </Accordions>

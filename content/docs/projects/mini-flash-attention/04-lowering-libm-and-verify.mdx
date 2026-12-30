@@ -1,0 +1,49 @@
+---
+title: "04 math.exp 降级与 PyTorch SDPA 对拍"
+description: "跑通 --convert-math-to-libm + -lm 编译链，并与 PyTorch 官方 scaled_dot_product_attention 逐元素对拍。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+前面两套项目只用了 `arith` 加减乘，而 Softmax 必须调用超越函数 **`math.exp`**。这一课打通 `math.exp` → `libm`（`expf`）降级链，并与 PyTorch 官方 SDPA 实现完成误差 `< 1e-6` 的严苛对拍。
+
+## 2. 编译命令（关键 Pass 与链接参数）
+
+```bash
+mlir-opt-19 artifacts/02_flash_attention.mlir   --convert-math-to-libm   --convert-scf-to-cf   --expand-strided-metadata   --lower-affine   --finalize-memref-to-llvm   --convert-arith-to-llvm   --convert-func-to-llvm   --convert-cf-to-llvm   --reconcile-unrealized-casts > artifacts/flash_llvm.mlir
+
+mlir-translate-19 --mlir-to-llvmir artifacts/flash_llvm.mlir -o artifacts/flash.ll
+clang++-19 -O2 -shared -fPIC artifacts/flash.ll -lm -o artifacts/lib_flash_attn.so
+```
+
+## 3. 常见坑 & 真实输出
+
+- **坑 1：漏加 `--convert-math-to-libm`**：`mlir-translate-19` 会报错找不到 `math` 方言（`math.exp` 无法直接转 LLVM IR）。
+- **坑 2：漏加 `-lm`**：链接 `.so` 时可能出现未定义符号 `expf`（运行期 `ctypes.CDLL` 报 `undefined symbol: expf`）。
+
+本机运行 `make -C labs/03-mini-flash-attention run` 真实输出：
+
+```text
+=== Attention 精度、中间内存与耗时对比 (S=256, D=64, Br=32, Bc=32) ===
+  [Naive] max_abs_err = 5.960e-07 | intermediate = 512.00 KiB | avg = 2.470 ms
+  [Flash] max_abs_err = 2.086e-07 | intermediate = 12.25 KiB | avg = 1.927 ms
+  |Naive - Flash|     = 4.470e-07
+  中间缓冲压缩比       : 41.8x (512 KiB -> 12.25 KiB)
+  分数块(S vs s_tile) : 64x (256 KiB -> 4 KiB)
+  CPU 耗时比          : 1.28x
+  Result: PASS
+```
+
+## 4. 动手练习
+
+1. 如果把 `--convert-math-to-libm` 换成 `--convert-math-to-llvm`，`math.exp` 会降级成什么？有什么好处？
+2. 为什么在本机实测中，FlashAttention 的误差 `2.086e-07` 甚至比 Naive 的 `5.960e-07` 还略小？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：`--convert-math-to-llvm` 会将 `math.exp` 降级为 LLVM 内建指令 **`@llvm.exp.f32`**，LLVM 后端在支持的平台上可以进一步做向量化或目标特定快速指令替换，但通常仍会按目标调用 libm；而 `--convert-math-to-libm` 在教学里语义最直观，直接对应标准 C `expf`。
+- **练习 2**：两者都处于 float32 机器精度（`~1e-7`）之内；FlashAttention 按 `Br/Bc=32` 局部归约（每次只对 32 个元素求和再合并），树状/分块累加的浮点舍入误差天然可能比一次性对 256 个元素顺序累加更小一点！
+
+</Accordion>
+</Accordions>

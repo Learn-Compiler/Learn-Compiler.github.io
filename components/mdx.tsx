@@ -13,6 +13,8 @@ import {
   PyPTOArchitectureDiagram,
   PyPTOFusionMemoryDiagram,
   PyPTODoubleBufferDiagram,
+  FlashAttentionMemoryDiagram,
+  OnlineSoftmaxStateDiagram,
 } from './diagrams';
 import { SeriesCatalog } from './series-catalog';
 
@@ -33,6 +35,8 @@ export function getMDXComponents(components?: MDXComponents) {
     PyPTOArchitectureDiagram,
     PyPTOFusionMemoryDiagram,
     PyPTODoubleBufferDiagram,
+    FlashAttentionMemoryDiagram,
+    OnlineSoftmaxStateDiagram,
     SeriesCatalog,
     ...components,
   } satisfies MDXComponents;

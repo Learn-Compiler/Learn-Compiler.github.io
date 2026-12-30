@@ -826,3 +826,55 @@ export function PyPTODoubleBufferDiagram() {
     </DiagramFrame>
   );
 }
+
+export function FlashAttentionMemoryDiagram() {
+  return (
+    <DiagramFrame title="中间内存对比（S=256, D=64, Br=Bc=32）：Naive O(S²) vs FlashAttention O(Br·Bc)">
+      <svg viewBox="0 0 820 164" className="w-full min-w-[660px] h-auto" xmlns="http://www.w3.org/2000/svg">
+        <text x={16} y={26} fontSize={12} fontWeight={800} fill="#dc2626">Naive Attention：512.00 KiB 堆缓冲（scores 256 KiB + probs 256 KiB）</text>
+        <rect x={16} y={38} width={620} height={36} rx={8} fill="#fee2e2" stroke="#dc2626" strokeWidth={2} />
+        <text x={326} y={61} textAnchor="middle" fontSize={12} fontWeight={700} fill="#991b1b">memref&lt;256x256xf32&gt; × 2 = 512 KiB (随序列长度 S² 爆炸)</text>
+        <text x={652} y={61} fontSize={12} fontWeight={800} fill="#dc2626">2.470 ms</text>
+
+        <text x={16} y={104} fontSize={12} fontWeight={800} fill="#16a34a">FlashAttention：12.25 KiB 片上栈缓冲（压缩 41.8×，零 S×S 矩阵！）</text>
+        <rect x={16} y={116} width={22} height={36} rx={5} fill="#dcfce7" stroke="#16a34a" strokeWidth={2} />
+        <text x={52} y={139} fontSize={11.5} fontWeight={700} className="fill-fd-foreground">s_tile (4 KiB) + o_tile (8 KiB) + m_i (128 B) + l_i (128 B) = 12.25 KiB</text>
+        <text x={652} y={139} fontSize={12} fontWeight={800} fill="#16a34a">1.927 ms (1.28×)</text>
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function OnlineSoftmaxStateDiagram() {
+  const steps = [
+    { label: 'Step 1', title: 'm_new = max(m_old, max(S_ij))', sub: '更新当前行最大值', color: '#2563eb' },
+    { label: 'Step 2', title: 'α = exp(m_old − m_new)', sub: '旧结果的修正系数', color: '#9333ea' },
+    { label: 'Step 3', title: 'l_new = l_old·α + sum(exp(S_ij−m_new))', sub: '在线更新分母', color: '#ea580c' },
+    { label: 'Step 4', title: 'O_i = O_i·α + P_ij @ V_j', sub: '流式累积，最后除 l_i', color: '#16a34a' },
+  ];
+  return (
+    <DiagramFrame title="Online Softmax 跨 Tile 状态递推（每遍历一个 K/V 块更新一次）">
+      <svg viewBox="0 0 880 112" className="w-full min-w-[700px] h-auto" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="lc-arr-fa" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        {steps.map((s, i) => {
+          const x = 8 + i * 218;
+          return (
+            <g key={s.label}>
+              <rect x={x} y={14} width={200} height={84} rx={12} className="fill-fd-secondary" stroke={s.color} strokeWidth={2} />
+              <text x={x + 100} y={36} textAnchor="middle" fontSize={11} fontWeight={800} fill={s.color} fontFamily="monospace">{s.label}</text>
+              <text x={x + 100} y={59} textAnchor="middle" fontSize={11} fontWeight={700} className="fill-fd-foreground" fontFamily="monospace">{s.title}</text>
+              <text x={x + 100} y={81} textAnchor="middle" fontSize={10.5} className="fill-fd-muted-foreground">{s.sub}</text>
+              {i < steps.length - 1 && (
+                <line x1={x + 200} y1={56} x2={x + 216} y2={56} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-fa)" />
+              )}
+            </g>
+          );
+        })}
+      </svg>
+    </DiagramFrame>
+  );
+}

@@ -1,0 +1,37 @@
+---
+title: "01 为什么 Naive Attention 会爆显存？"
+description: "拆解标准 Scaled Dot-Product Attention 的 O(S²) 显存占用与访存瓶颈。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+普通 `MatMul + ReLU` 只要逐块算就能融合，但 **Attention 中间夹着一个跨整行的 Softmax**！如果不改算法，朴素实现必须先把完整的 `S × S` 分数矩阵算完并写进显存/内存，在长上下文（如 `S = 4K / 32K / 128K`）下瞬间爆显存。
+
+## 2. 核心概念与直觉
+
+Standard Attention 公式：
+
+```text
+Attention(Q, K, V) = softmax(Q · Kᵀ / √D) · V
+```
+
+以 `S=256, D=64, float32` 为例：
+- 输入 `Q / K / V` 和输出 `O` 各自只有 `256 × 64 × 4 B = 64 KiB`；
+- 但中间矩阵 `scores` 和 `probs` 都是 `256 × 256 × 4 B = 256 KiB`——**两份中间结果占 `512 KiB`，是单个输入的 8 倍！**
+- 当序列长度涨到 `S = 8192` 时，单个 `S × S` float32 矩阵就是 **`256 MiB`**，而输入 `Q` 只有 `2 MiB`！
+
+## 3. 动手练习
+
+1. 按 `float32` 计算：当 `S = 4096, D = 64` 时，Naive Attention 仅 `scores + probs` 两个中间矩阵要占多少 MiB？如果改用 FlashAttention（`Br = 32, Bc = 32`），中间缓冲区是多少 KiB？
+2. 为什么说 FlashAttention **没有减少总计算量（FLOPs）**，却依然能大幅加速大模型推理？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：
+  - Naive：`2 × 4096 × 4096 × 4 B = 134,217,728 B = 128 MiB`；
+  - FlashAttention（`Br=Bc=32, D=64`）：`((32×32) + 2×32 + (32×64)) × 4 B = 12.25 KiB`——**与序列长度 `S` 无关，压缩超过 10,699 倍！**
+- **练习 2**：FlashAttention 的核心收益是 **IO-Awareness（访存感知）**：把原本来回穿梭于 HBM/GM 的 O(S²) 中间矩阵全部留在片上缓存（SRAM/UB）里，大幅削减慢速显存读写次数（HBM 带宽才是长序列 Attention 的真正瓶颈）。
+
+</Accordion>
+</Accordions>

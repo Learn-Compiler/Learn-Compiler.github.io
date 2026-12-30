@@ -1,0 +1,13 @@
+{
+  "title": "mini-flash-attention：Online Softmax 与分块注意力",
+  "description": "项目实战 · 零 S×S 矩阵中间落盘，中间缓冲压缩 41.8×，与 PyTorch SDPA 对拍",
+  "root": true,
+  "pages": [
+    "index",
+    "01-attention-bottleneck",
+    "02-online-softmax-math",
+    "03-mlir-naive-vs-flash",
+    "04-lowering-libm-and-verify",
+    "05-benchmark-and-pypto-mapping"
+  ]
+}

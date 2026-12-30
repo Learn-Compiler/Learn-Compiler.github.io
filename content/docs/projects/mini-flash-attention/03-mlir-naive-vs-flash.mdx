@@ -1,0 +1,57 @@
+---
+title: "03 MLIR 实现对比：Naive vs Flash"
+description: "逐行对比两份真实 MLIR 19 文件：memref.alloc 全局落盘 vs scf.for + iter_args + memref.alloca 片上流式。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+把第 02 课的数学公式直接落成合法的 **MLIR 19 IR**（`labs/03-mini-flash-attention/attention_mlir.py`），体会 **`scf.for ... iter_args`** 表达跨迭代归约状态的优雅。
+
+## 2. 核心代码对比
+
+**Naive Attention（物化 `256×256` 堆缓冲，共 `512 KiB`）**：
+
+```llvm
+%scores = memref.alloc() : memref<256x256xf32>
+%probs  = memref.alloc() : memref<256x256xf32>
+// ... 3 个独立的全矩阵循环 ...
+memref.dealloc %scores : memref<256x256xf32>
+memref.dealloc %probs  : memref<256x256xf32>
+```
+
+**FlashAttention（零 `S×S` 矩阵，仅 `12.25 KiB` 栈上缓冲）**：
+
+```llvm
+%s_tile = memref.alloca() : memref<32x32xf32>   // 4 KiB
+%m_i    = memref.alloca() : memref<32xf32>      // 128 B
+%l_i    = memref.alloca() : memref<32xf32>      // 128 B
+%o_tile = memref.alloca() : memref<32x64xf32>   // 8 KiB
+
+scf.for %i0 = %c0 to %cS step %cBr {
+  // 初始化 m_i = -inf, l_i = 0, o_tile = 0
+  scf.for %j0 = %c0 to %cS step %cBc {
+    // 1) s_tile = (Q_i @ K_j^T) * 0.125
+    // 2) Online Softmax 更新 m_new, alpha, l_new
+    %m_diff = arith.subf %m_old, %m_new : f32
+    %alpha  = math.exp %m_diff : f32
+    // 3) o_tile = o_tile * alpha + P_ij @ V_j
+  }
+  // 4) 仅最后除一次 l_i 写回 GM Out
+}
+```
+
+> 完整 108 行可编译 IR 见 `labs/03-mini-flash-attention/artifacts/02_flash_attention.mlir`。
+
+## 3. 动手练习
+
+1. `scf.for ... iter_args(%sum = %zero) -> (f32)` 结尾必须配哪一条指令来把本轮的新值交给下一轮？
+2. 为什么我们在 FlashAttention 里用 `memref.alloca()` 而不是 `memref.alloc()`？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：必须配 **`scf.yield %ns : f32`**（数量与类型都要和 `iter_args` 一一对应），它本质上是循环回边的 SSA `φ` 节点传递。
+- **练习 2**：`memref.alloca()` 在函数栈帧上分配固定大小（`12.25 KiB`）的片上临时空间，函数返回自动回收、**零 `malloc`/`free` 调用开销**，且极易常驻 CPU L1d 缓存（在 NPU 上则对应片上 UB/SRAM 固定静态分配）。
+
+</Accordion>
+</Accordions>

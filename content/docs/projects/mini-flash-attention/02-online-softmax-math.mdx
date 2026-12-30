@@ -1,0 +1,36 @@
+---
+title: "02 Online Softmax 数学递推"
+description: "在不提前看到整行数据的前提下，如何只扫描一遍 K/V 块就算出精确的数值稳定 Softmax？"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+朴素安全 Softmax 需要对每一行扫描 **3 遍**：① 求整行 `max`；② 减 `max` 求 `exp` 与总和 `l`；③ 除以 `l`。这一课掌握 **Online Softmax**，让你像滚动账本一样**每来一个新块就修正旧结果**！
+
+## 2. 核心递推公式（配图）
+
+<OnlineSoftmaxStateDiagram />
+
+假设前面已经处理完前 `j-1` 块，手里握着 3 个状态：当前最大值 `m_old`、指数和 `l_old`、未归一化输出 `O_old`。  
+新来一块 `S_ij = Q_i · K_jᵀ / √D` 时，只需 4 步：
+
+1. `m_new = max(m_old, max_c S_ij[r, c])`
+2. `alpha = exp(m_old - m_new)`（因为 `m_new >= m_old`，所以 `m_old - m_new <= 0`，**永远不会上溢！**）
+3. `l_new = l_old * alpha + sum_c exp(S_ij[r, c] - m_new)`
+4. `O_new = O_old * alpha + P_ij @ V_j`
+
+所有 K/V 块全部流完后，**仅归一化一次**：`O = O_final / l_final`！
+
+## 3. 动手练习
+
+1. 当第一块（`j0 = 0`）刚进来时，`m_old = -3.40282347e+38`（约 `-FLT_MAX`），`l_old = 0`。请代入公式检查 `alpha = exp(m_old - m_new)` 的值是多少，会不会产生 `NaN`？
+2. 如果去掉每一步的 `m_old - m_new` 而直接算 `exp(x)`，在 FP32 中大概 `x` 超过多少就会溢出成 `inf`？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：`m_new` 是真实有限值，因此 `m_old - m_new` 是极小的负数，`exp(-3.4e38) = 0.0`（安全下溢为 0，不是 `NaN`）；接着 `l_old * 0.0 = 0.0`、`O_old * 0.0 = 0.0`，第一块结果自然成为初始状态，完全无需额外写 `if (j0 == 0)` 分支！
+- **练习 2**：float32 的最大有限值约 `3.4e38`，而 `ln(3.4e38) ≈ 88.72`，所以只要分数 `x > 88.7` 就会溢出成 `inf`，再做 `inf / inf` 就会得到 **`NaN`**！
+
+</Accordion>
+</Accordions>

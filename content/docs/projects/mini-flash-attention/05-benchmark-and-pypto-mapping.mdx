@@ -1,0 +1,41 @@
+---
+title: "05 性能复盘与华为 PyPTO AIC/AIV 映射"
+description: "把 FlashAttention 串回 mini-pypto 的 AIC/AIV 双核流水线，看懂工业界大模型加速的核心秘密。"
+---
+
+## 1. 一句话目标 & 复盘
+
+`S=256, D=64` 虽然很小，我们已经实测看到：
+- **中间内存压缩 `41.8×`**（`512 KiB → 12.25 KiB`）；
+- **分数块压缩 `64×`**（`256 KiB → 4 KiB`）；
+- **CPU 端直接提速 `1.28×`**（`2.470 ms → 1.927 ms`），且在长序列（`S=2K/8K`）和带宽受限的 GPU/NPU 上加速比会进一步扩大！
+
+## 2. 如何映射回华为 PyPTO（`AIC` / `AIV` 协同）
+
+把 `02_flash_attention.mlir` 的每个 `j0` 循环体拆开，你会发现它天然就是 **昇腾双核流水线的教科书案例**：
+
+| FlashAttention 子步骤 | 对应核心 | 同步与优化 |
+| --- | --- | --- |
+| `S_ij = Q_i @ K_j^T` | **AIC（Cube）** | 读取 L1 中双缓冲预取的 `K_j` |
+| `tsync (AIC → AIV)` | 跨核事件 | 仅传递 `32×32`（`4 KiB`）小块 |
+| `m_new / alpha / exp / l_new` | **AIV（Vector）** | 完全在 UB 内向量化执行 |
+| `tsync (AIV → AIC)` | 跨核事件 | 将 `P_ij` 交给 AIC |
+| `O_i = O_i * alpha + P_ij @ V_j` | **AIV 缩放 + AIC 乘加** | Ping-Pong 与下一块 `K_{j+1}` / `V_{j+1}` 重叠 |
+
+## 3. 动手练习
+
+1. 如果把 `Br=32, Bc=32` 改成 `Br=64, Bc=64`（`D=64`），`FlashAttention` 的中间缓冲区 `s_tile + o_tile + m_i + l_i` 总共需要多少 KiB？
+2. 思考：为什么在真实的 **FlashAttention-2** 中，通常只在最外层把 `Q` 分块并放到不同核上并行，而把 `K/V` 循环放内层？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：
+  - `s_tile`：`64 × 64 × 4 B = 16 KiB`
+  - `o_tile`：`64 × 64 × 4 B = 16 KiB`
+  - `m_i + l_i`：`2 × 64 × 4 B = 0.5 KiB`
+  - 合计：**`32.5 KiB`**（依然可以稳稳装进常见 L1/UB 缓存，且比 Naive 的 `512 KiB` 小 `15.8×`！）。
+- **练习 2**：不同 `Q` 行块的输出 `O_i` **完全独立**，可以零通信并行分发到多个核心上；而每个 `Q` 块流式扫完 `K/V` 时，`O_i`、`m_i`、`l_i` 始终常驻本核 UB/寄存器，彻底避免了多核归约 `O_i` 的原子写与同步开销！
+
+</Accordion>
+</Accordions>

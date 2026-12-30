@@ -32,3 +32,6 @@ build/
 .venv/
 labs/01-mini-model-compiler/artifacts/
 labs/02-mini-pypto/artifacts/
+labs/03-mini-flash-attention/artifacts/
+labs/04-mlir-transform-vector/artifacts/
+labs/05-mini-quant-compiler/artifacts/

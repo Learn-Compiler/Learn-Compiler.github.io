@@ -1,0 +1,11 @@
+---
+title: "新系列上线：mini-flash-attention（Online Softmax & MLIR 分块注意力）"
+description: "零 S×S 矩阵落盘，中间缓冲压缩 41.8×，与 PyTorch SDPA 对拍最大误差 2.086e-07。"
+---
+
+我们上线了新的项目实战系列：**[mini-flash-attention：Online Softmax 与分块注意力](/docs/projects/mini-flash-attention)**。
+
+在 `S=256, D=64, Br=32, Bc=32`（float32）下实测：
+- **中间缓冲区**：`512.00 KiB → 12.25 KiB`（**压缩 `41.8×`**，分数块 `256 KiB → 4 KiB`）；
+- **CPU 墙钟耗时**：`2.470 ms → 1.927 ms`（**`1.28×`**）；
+- **vs PyTorch `scaled_dot_product_attention`**：`max_abs_err = 2.086e-07`（**PASS**）。

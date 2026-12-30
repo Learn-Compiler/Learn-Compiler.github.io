@@ -1,9 +1,9 @@
 ---
 title: "05 精度/性能报告与工业界进阶"
-description: "客观分析 max_err=0.0166 但 cosine=0.999866 的含义，并梳理 Per-Channel / VNNI / W4A16 进阶路线。"
+description: "完整展示 emit_mlir.py 生成器思路、实测报告与 per-tensor vs per-channel 误差对比代码。"
 ---
 
-## 1. 真实输出（验证证据）
+## 1. 真实终端实测报告
 
 ```text
 === FP32 vs INT8 PTQ 量化编译器实测报告 (128->256->64, B=16) ===
@@ -15,16 +15,194 @@ description: "客观分析 max_err=0.0166 但 cosine=0.999866 的含义，并梳
 ```
 
 怎么解读 `max_err = 1.664e-02` 而 `cosine = 0.999866`？
-- 因为输出数值范围大约在 `[-1, 1]`，单点出现 `0.016` 的舍入偏差很常见，但**整体向量方向几乎完全重合（余弦相似度 0.99987）**——对分类 logit 排序与特征相似度几乎零影响！
-- 而且在当前机器上，即使**还没启用 x86 AVX-VNNI / NPU INT8 Cube 专用指令**，仅靠 4× 更小的权重与中间激活缓存占用，就已经拿到了 **`1.20×`** 真实加速！
+- 输出数值范围约 `[-1, 1]`，单点出现 `0.016` 舍入误差很正常，但整体向量方向几乎完全重合（`0.99987`）；
+- 即使**尚未启用 x86 AVX-VNNI / NPU INT8 Cube**，仅靠 4× 更小的权重与中间激活缓存占用，就已经跑出 **`1.20×`** 真实加速！
 
-## 2. 工业界进阶路线
+## 2. 一段可直接跑的对照实验：Per-Tensor vs Per-Channel
 
-1. **Per-Channel 量化**：为输出通道 `j` 各配一个 `s_w[j]`，精度还能再提升一个数量级；
-2. **专用 INT8 硬件指令**：在 x86 启用 `VNNI` (`vpdpbusd`)、在昇腾启用 AIC `INT8` Cube（通常可获 `2× ~ 4×` 算力倍增）；
-3. **LLM 权重量化**：`W4A16` / `GPTQ` / `AWQ`——把显存带宽瓶颈再压低 4 倍！
+你可以把下面 15 行贴进终端跑一下，亲眼看看把 `W1` 改成按列（per-channel）量化后误差降了多少：
 
-## 3. 动手练习
+```python
+import numpy as np
+
+w1 = np.load("labs/05-mini-quant-compiler/artifacts/w1_fp32.npy")
+# 1) Per-tensor (全矩阵共用 1 个 scale)
+s_t = np.max(np.abs(w1)) / 127.0
+w1_t = np.clip(np.rint(w1 / s_t), -127, 127) * s_t
+
+# 2) Per-channel (每列输出通道单独 1 个 scale)
+s_c = np.max(np.abs(w1), axis=0, keepdims=True) / 127.0
+w1_c = np.clip(np.rint(w1 / s_c), -127, 127) * s_c
+
+print("Per-tensor  MAE:", float(np.mean(np.abs(w1 - w1_t))))
+print("Per-channel MAE:", float(np.mean(np.abs(w1 - w1_c))))
+```
+
+## 3. 完整 MLIR 发射器源码（`compiler/emit_mlir.py`）
+
+如果你想把网络规模、batch 大小或 `i8/f32` 类型改成动态参数，直接改 `emit_mlir.py` 顶部的 `B, IN, H, OUT` 即可：
+
+```python
+"""生成两份真实 MLIR 19 文件：FP32 MLP vs INT8 QDQ MLP (i8 x i8 -> i32 accum -> rescale)。"""
+from __future__ import annotations
+import json
+from pathlib import Path
+
+B, IN, H, OUT = 16, 128, 256, 64
+
+
+def emit_fp32() -> str:
+    return f"""module {{
+  func.func @mlp_fp32(
+      %X: memref<{B}x{IN}xf32>,
+      %W1: memref<{IN}x{H}xf32>,
+      %b1: memref<{H}xf32>,
+      %W2: memref<{H}x{OUT}xf32>,
+      %b2: memref<{OUT}xf32>,
+      %Y: memref<{B}x{OUT}xf32>) attributes {{llvm.emit_c_interface}} {{
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cB = arith.constant {B} : index
+    %cIN = arith.constant {IN} : index
+    %cH = arith.constant {H} : index
+    %cOUT = arith.constant {OUT} : index
+    %zero = arith.constant 0.0 : f32
+
+    %mid = memref.alloca() : memref<{B}x{H}xf32>
+
+    // Layer 1: ReLU(X @ W1 + b1)
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cH step %c1 {{
+        %acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %zero) -> (f32) {{
+          %xv = memref.load %X[%i, %k] : memref<{B}x{IN}xf32>
+          %wv = memref.load %W1[%k, %j] : memref<{IN}x{H}xf32>
+          %p = arith.mulf %xv, %wv : f32
+          %ns = arith.addf %s, %p : f32
+          scf.yield %ns : f32
+        }}
+        %bv = memref.load %b1[%j] : memref<{H}xf32>
+        %sum = arith.addf %acc, %bv : f32
+        %r = arith.maximumf %sum, %zero : f32
+        memref.store %r, %mid[%i, %j] : memref<{B}x{H}xf32>
+      }}
+    }}
+
+    // Layer 2: mid @ W2 + b2
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cOUT step %c1 {{
+        %acc = scf.for %k = %c0 to %cH step %c1 iter_args(%s = %zero) -> (f32) {{
+          %mv = memref.load %mid[%i, %k] : memref<{B}x{H}xf32>
+          %wv = memref.load %W2[%k, %j] : memref<{H}x{OUT}xf32>
+          %p = arith.mulf %mv, %wv : f32
+          %ns = arith.addf %s, %p : f32
+          scf.yield %ns : f32
+        }}
+        %bv = memref.load %b2[%j] : memref<{OUT}xf32>
+        %sum = arith.addf %acc, %bv : f32
+        memref.store %sum, %Y[%i, %j] : memref<{B}x{OUT}xf32>
+      }}
+    }}
+    return
+  }}
+}}
+"""
+
+
+def emit_int8(scales: dict) -> str:
+    m1 = scales["m1"]
+    m2 = scales["m2"]
+    inv_sa = scales["inv_s_act1"]
+    return f"""module {{
+  func.func @mlp_int8(
+      %Xq: memref<{B}x{IN}xi8>,
+      %W1q: memref<{IN}x{H}xi8>,
+      %b1: memref<{H}xf32>,
+      %W2q: memref<{H}x{OUT}xi8>,
+      %b2: memref<{OUT}xf32>,
+      %Y: memref<{B}x{OUT}xf32>) attributes {{llvm.emit_c_interface}} {{
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cB = arith.constant {B} : index
+    %cIN = arith.constant {IN} : index
+    %cH = arith.constant {H} : index
+    %cOUT = arith.constant {OUT} : index
+    %izero = arith.constant 0 : i32
+    %fzero = arith.constant 0.0 : f32
+    %c127 = arith.constant 127.0 : f32
+    %m1 = arith.constant {m1:.10e} : f32
+    %m2 = arith.constant {m2:.10e} : f32
+    %inv_sa = arith.constant {inv_sa:.10e} : f32
+
+    // 中间激活也用 INT8 驻留！(16x256 i8 = 4 KiB，比 FP32 省 4x!)
+    %mid_q = memref.alloca() : memref<{B}x{H}xi8>
+
+    // Layer 1: i8 x i8 -> i32 累加 -> 反量化(m1) + b1 -> ReLU -> 重定量(i8)
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cH step %c1 {{
+        %acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %izero) -> (i32) {{
+          %xq8 = memref.load %Xq[%i, %k] : memref<{B}x{IN}xi8>
+          %wq8 = memref.load %W1q[%k, %j] : memref<{IN}x{H}xi8>
+          %x32 = arith.extsi %xq8 : i8 to i32
+          %w32 = arith.extsi %wq8 : i8 to i32
+          %p32 = arith.muli %x32, %w32 : i32
+          %ns = arith.addi %s, %p32 : i32
+          scf.yield %ns : i32
+        }}
+        %acc_f = arith.sitofp %acc : i32 to f32
+        %deq = arith.mulf %acc_f, %m1 : f32
+        %bv = memref.load %b1[%j] : memref<{H}xf32>
+        %sum = arith.addf %deq, %bv : f32
+        %relued = arith.maximumf %sum, %fzero : f32
+        %scaled = arith.mulf %relued, %inv_sa : f32
+        %clamped = arith.minimumf %scaled, %c127 : f32
+        %q32 = arith.fptosi %clamped : f32 to i32
+        %q8 = arith.trunci %q32 : i32 to i8
+        memref.store %q8, %mid_q[%i, %j] : memref<{B}x{H}xi8>
+      }}
+    }}
+
+    // Layer 2: i8 x i8 -> i32 累加 -> 反量化(m2) + b2 -> FP32 输出
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cOUT step %c1 {{
+        %acc = scf.for %k = %c0 to %cH step %c1 iter_args(%s = %izero) -> (i32) {{
+          %mq8 = memref.load %mid_q[%i, %k] : memref<{B}x{H}xi8>
+          %wq8 = memref.load %W2q[%k, %j] : memref<{H}x{OUT}xi8>
+          %m32 = arith.extsi %mq8 : i8 to i32
+          %w32 = arith.extsi %wq8 : i8 to i32
+          %p32 = arith.muli %m32, %w32 : i32
+          %ns = arith.addi %s, %p32 : i32
+          scf.yield %ns : i32
+        }}
+        %acc_f = arith.sitofp %acc : i32 to f32
+        %deq = arith.mulf %acc_f, %m2 : f32
+        %bv = memref.load %b2[%j] : memref<{OUT}xf32>
+        %out = arith.addf %deq, %bv : f32
+        memref.store %out, %Y[%i, %j] : memref<{B}x{OUT}xf32>
+      }}
+    }}
+    return
+  }}
+}}
+"""
+
+
+def main() -> None:
+    art = Path(__file__).resolve().parent.parent / "artifacts"
+    scales = json.loads((art / "scales.json").read_text(encoding="utf-8"))
+    p_fp = art / "01_fp32_mlp.mlir"
+    p_i8 = art / "02_int8_mlp.mlir"
+    p_fp.write_text(emit_fp32(), encoding="utf-8")
+    p_i8.write_text(emit_int8(scales), encoding="utf-8")
+    print(f"[emit_mlir] wrote {p_fp.name}, {p_i8.name}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## 动手练习
 
 1. 如果在 `verify_quant.py` 中把 `QuantMLP` 改成 `x_q` 用 **per-token**（每一行单独算 `s_x[i]`）而不是 per-tensor，预计 `cosine` 和 `max_err` 会怎么变？
 2. 为什么我们在测试报告里除了 `max_err` 还必须看 `cosine_sim`？

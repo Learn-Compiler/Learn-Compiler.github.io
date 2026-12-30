@@ -1,11 +1,11 @@
 ---
 title: "02 Online Softmax 数学递推"
-description: "在不提前看到整行数据的前提下，如何只扫描一遍 K/V 块就算出精确的数值稳定 Softmax？"
+description: "掌握跨 Tile 递推公式，并用一段可直接复制运行的 Python 脚本验证与标准 Softmax 数值一致。"
 ---
 
 ## 1. 一句话目标 & 解决什么痛点
 
-朴素安全 Softmax 需要对每一行扫描 **3 遍**：① 求整行 `max`；② 减 `max` 求 `exp` 与总和 `l`；③ 除以 `l`。这一课掌握 **Online Softmax**，让你像滚动账本一样**每来一个新块就修正旧结果**！
+朴素安全 Softmax 必须先看到**整行**才能求最大值和总和。这一课掌握 **Online Softmax**，像滚动记账一样**每来一个新块就修正旧结果**！
 
 ## 2. 核心递推公式（配图）
 
@@ -15,13 +15,54 @@ description: "在不提前看到整行数据的前提下，如何只扫描一遍
 新来一块 `S_ij = Q_i · K_jᵀ / √D` 时，只需 4 步：
 
 1. `m_new = max(m_old, max_c S_ij[r, c])`
-2. `alpha = exp(m_old - m_new)`（因为 `m_new >= m_old`，所以 `m_old - m_new <= 0`，**永远不会上溢！**）
+2. `alpha = exp(m_old - m_new)`（因为 `m_new >= m_old`，指数 `<= 0`，**永远不会上溢！**）
 3. `l_new = l_old * alpha + sum_c exp(S_ij[r, c] - m_new)`
 4. `O_new = O_old * alpha + P_ij @ V_j`
 
 所有 K/V 块全部流完后，**仅归一化一次**：`O = O_final / l_final`！
 
-## 3. 动手练习
+## 3. 可直接复制运行的 Python 验证代码
+
+在动手写 MLIR 之前，用 25 行 NumPy 验证 Online Softmax 与标准 3-pass Softmax 是否完全等价：
+
+```python
+import numpy as np
+
+rng = np.random.default_rng(0)
+S, D, Bc = 256, 64, 32
+q = rng.standard_normal(D, dtype=np.float32)       # 单行 Query
+K = rng.standard_normal((S, D), dtype=np.float32)
+V = rng.standard_normal((S, D), dtype=np.float32)
+scale = np.float32(1.0 / np.sqrt(D))
+
+# 1) 标准 3-pass Attention (物化整行 scores)
+scores = (K @ q) * scale
+m_ref = np.max(scores)
+p_ref = np.exp(scores - m_ref)
+o_ref = (p_ref / np.sum(p_ref)) @ V
+
+# 2) Online Softmax 分块流式计算 (只存 Bc=32 小块!)
+m_i = np.float32(-3.40282347e+38)
+l_i = np.float32(0.0)
+o_i = np.zeros(D, dtype=np.float32)
+for j0 in range(0, S, Bc):
+    s_tile = (K[j0:j0+Bc] @ q) * scale          # 仅 Bc 个标量
+    m_new = max(m_i, float(np.max(s_tile)))
+    alpha = np.exp(m_i - m_new)
+    p_tile = np.exp(s_tile - m_new)
+    l_i = l_i * alpha + np.sum(p_tile)
+    o_i = o_i * alpha + (p_tile @ V[j0:j0+Bc])
+    m_i = m_new
+o_online = o_i / l_i
+
+print("max_abs_err:", float(np.max(np.abs(o_ref - o_online))))
+```
+
+这段 10 行循环就是下一课 `02_flash_attention.mlir` 的逐行蓝本！
+
+---
+
+## 动手练习
 
 1. 当第一块（`j0 = 0`）刚进来时，`m_old = -3.40282347e+38`（约 `-FLT_MAX`），`l_old = 0`。请代入公式检查 `alpha = exp(m_old - m_new)` 的值是多少，会不会产生 `NaN`？
 2. 如果去掉每一步的 `m_old - m_new` 而直接算 `exp(x)`，在 FP32 中大概 `x` 超过多少就会溢出成 `inf`？

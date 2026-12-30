@@ -1,26 +1,109 @@
 ---
 title: "01 为什么 Naive Attention 会爆显存？"
-description: "拆解标准 Scaled Dot-Product Attention 的 O(S²) 显存占用与访存瓶颈。"
+description: "拆解标准 Scaled Dot-Product Attention 的 O(S²) 显存占用，并完整阅读 Naive MLIR 实现。"
 ---
 
 ## 1. 一句话目标 & 解决什么痛点
 
-普通 `MatMul + ReLU` 只要逐块算就能融合，但 **Attention 中间夹着一个跨整行的 Softmax**！如果不改算法，朴素实现必须先把完整的 `S × S` 分数矩阵算完并写进显存/内存，在长上下文（如 `S = 4K / 32K / 128K`）下瞬间爆显存。
+普通 `MatMul + ReLU` 只要逐块算就能融合，但 **Attention 中间夹着一个跨整行的 Softmax**！如果不改算法，朴素实现必须先把完整的 `S × S` 分数矩阵算完并写进显存/内存，在长上下文（如 `S = 4K / 32K / 128K`）下会直接爆显存。
 
-## 2. 核心概念与直觉
-
-Standard Attention 公式：
+## 2. 核心公式与显存账本
 
 ```text
 Attention(Q, K, V) = softmax(Q · Kᵀ / √D) · V
 ```
 
 以 `S=256, D=64, float32` 为例：
-- 输入 `Q / K / V` 和输出 `O` 各自只有 `256 × 64 × 4 B = 64 KiB`；
+- 输入 `Q / K / V` 与输出 `O` 各自只有 `256 × 64 × 4 B = 64 KiB`；
 - 但中间矩阵 `scores` 和 `probs` 都是 `256 × 256 × 4 B = 256 KiB`——**两份中间结果占 `512 KiB`，是单个输入的 8 倍！**
-- 当序列长度涨到 `S = 8192` 时，单个 `S × S` float32 矩阵就是 **`256 MiB`**，而输入 `Q` 只有 `2 MiB`！
+- 当序列长度涨到 `S = 8192` 时，仅 `scores + probs` 就高达 **`512 MiB`**，而输入 `Q` 只有 `2 MiB`。
 
-## 3. 动手练习
+## 3. 完整 Naive Attention 实现（`01_naive_attention.mlir`，71 行）
+
+下面是本实验由 `attention_mlir.py` 真实生成的 **Naive Attention** 完整 MLIR 源码。注意它开头分配的两块 `256×256` 堆缓冲 `%scores` 和 `%probs`：
+
+```llvm
+// Naive Attention: materializes full 256x256 scores & probs buffers (512 KiB intermediate!)
+module {
+  func.func @naive_attention(%Q: memref<256x64xf32>, %K: memref<256x64xf32>, %V: memref<256x64xf32>, %O: memref<256x64xf32>) attributes {llvm.emit_c_interface} {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cS = arith.constant 256 : index
+    %cD = arith.constant 64 : index
+    %zero = arith.constant 0.0 : f32
+    %neg_inf = arith.constant -3.40282347e+38 : f32
+    %scale = arith.constant 0.12500000 : f32
+
+    // O(S^2) 中间矩阵：scores (256 KiB) + probs (256 KiB) = 512 KiB
+    %scores = memref.alloc() : memref<256x256xf32>
+    %probs = memref.alloc() : memref<256x256xf32>
+
+    // 1) scores = (Q @ K^T) * scale
+    scf.for %i = %c0 to %cS step %c1 {
+      scf.for %j = %c0 to %cS step %c1 {
+        %acc = scf.for %d = %c0 to %cD step %c1 iter_args(%sum = %zero) -> (f32) {
+          %qv = memref.load %Q[%i, %d] : memref<256x64xf32>
+          %kv = memref.load %K[%j, %d] : memref<256x64xf32>
+          %p = arith.mulf %qv, %kv : f32
+          %ns = arith.addf %sum, %p : f32
+          scf.yield %ns : f32
+        }
+        %scaled = arith.mulf %acc, %scale : f32
+        memref.store %scaled, %scores[%i, %j] : memref<256x256xf32>
+      }
+    }
+
+    // 2) Safe Softmax (2 passes over scores row)
+    scf.for %i = %c0 to %cS step %c1 {
+      %row_max = scf.for %j = %c0 to %cS step %c1 iter_args(%m = %neg_inf) -> (f32) {
+        %sv = memref.load %scores[%i, %j] : memref<256x256xf32>
+        %nm = arith.maximumf %m, %sv : f32
+        scf.yield %nm : f32
+      }
+      %row_sum = scf.for %j = %c0 to %cS step %c1 iter_args(%s = %zero) -> (f32) {
+        %sv = memref.load %scores[%i, %j] : memref<256x256xf32>
+        %diff = arith.subf %sv, %row_max : f32
+        %e = math.exp %diff : f32
+        memref.store %e, %probs[%i, %j] : memref<256x256xf32>
+        %ns = arith.addf %s, %e : f32
+        scf.yield %ns : f32
+      }
+      scf.for %j = %c0 to %cS step %c1 {
+        %e = memref.load %probs[%i, %j] : memref<256x256xf32>
+        %p = arith.divf %e, %row_sum : f32
+        memref.store %p, %probs[%i, %j] : memref<256x256xf32>
+      }
+    }
+
+    // 3) O = probs @ V
+    scf.for %i = %c0 to %cS step %c1 {
+      scf.for %d = %c0 to %cD step %c1 {
+        %acc = scf.for %j = %c0 to %cS step %c1 iter_args(%sum = %zero) -> (f32) {
+          %pv = memref.load %probs[%i, %j] : memref<256x256xf32>
+          %vv = memref.load %V[%j, %d] : memref<256x64xf32>
+          %p = arith.mulf %pv, %vv : f32
+          %ns = arith.addf %sum, %p : f32
+          scf.yield %ns : f32
+        }
+        memref.store %acc, %O[%i, %d] : memref<256x64xf32>
+      }
+    }
+
+    memref.dealloc %scores : memref<256x256xf32>
+    memref.dealloc %probs : memref<256x256xf32>
+    return
+  }
+}
+```
+
+逐段看懂这 3 个阶段：
+1. **阶段 1（`scores = (Q @ K^T) * 0.125`）**：写出完整 `256×256` 分数矩阵（`256 KiB`）；
+2. **阶段 2（Safe Softmax）**：对每一行扫描 **3 遍**（求 `row_max` → 求 `exp` 与 `row_sum` 并写 `%probs` → 再读 `%probs` 除 `row_sum` 写回）；
+3. **阶段 3（`O = probs @ V`）**：再读完整 `%probs` 算出最终输出 `%O`，最后用 `memref.dealloc` 释放两块大缓冲。
+
+---
+
+## 动手练习
 
 1. 按 `float32` 计算：当 `S = 4096, D = 64` 时，Naive Attention 仅 `scores + probs` 两个中间矩阵要占多少 MiB？如果改用 FlashAttention（`Br = 32, Bc = 32`），中间缓冲区是多少 KiB？
 2. 为什么说 FlashAttention **没有减少总计算量（FLOPs）**，却依然能大幅加速大模型推理？

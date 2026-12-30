@@ -1,13 +1,87 @@
 ---
 title: "04 降级编译与多类型 MemRef ABI"
-description: "在同一函数签名里同时传入 memref<...xi8> 和 memref<...xf32>，避开 ctypes 类型错配坑。"
+description: "完整展示 Makefile、verify_quant.py（127 行）及 int8_llvm.mlir 中的 sext/trunc 指令。"
 ---
 
-## 1. 关键代码（`runtime/verify_quant.py`）
+## 1. 完整构建脚本（`labs/05-mini-quant-compiler/Makefile`）
 
-`mlp_int8` 同时接收 **INT8 权重/输入** 和 **FP32 bias/输出**，用工厂函数构造对应类型的 MemRef 描述符即可：
+```makefile
+# Learn-Compiler Lab 05: mini-quant-compiler (PTQ Symmetric INT8 MLP in MLIR 19)
+ART := artifacts
+PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
+
+TO_LLVM := \
+  --convert-scf-to-cf \
+  --expand-strided-metadata \
+  --lower-affine \
+  --finalize-memref-to-llvm \
+  --convert-arith-to-llvm \
+  --convert-func-to-llvm \
+  --convert-cf-to-llvm \
+  --reconcile-unrealized-casts
+
+.PHONY: all calibrate emit compile verify run clean
+
+all: run
+
+calibrate:
+	$(PY) models/export_and_calibrate.py
+
+emit:
+	python3 -B compiler/emit_mlir.py
+
+compile:
+	mlir-opt-19 $(ART)/01_fp32_mlp.mlir $(TO_LLVM) > $(ART)/fp32_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/fp32_llvm.mlir -o $(ART)/fp32.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/fp32.ll -o $(ART)/lib_fp32.so
+
+	mlir-opt-19 $(ART)/02_int8_mlp.mlir $(TO_LLVM) > $(ART)/int8_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/int8_llvm.mlir -o $(ART)/int8.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/int8.ll -o $(ART)/lib_int8.so
+
+verify:
+	$(PY) runtime/verify_quant.py
+
+run: calibrate emit compile verify
+
+clean:
+	rm -rf $(ART)
+```
+
+## 2. `int8_llvm.mlir` 中的核心类型转换指令
+
+```llvm
+    %79 = llvm.mul %70, %78 : i64
+    %85 = llvm.mul %74, %84 : i64
+    %89 = llvm.sext %82 : i8 to i32
+    %90 = llvm.sext %88 : i8 to i32
+    %91 = llvm.mul %89, %90 : i32
+    %94 = llvm.sitofp %75 : i32 to f32
+    %103 = llvm.fptosi %102 : f32 to i32
+    %104 = llvm.trunc %103 : i32 to i8
+    %107 = llvm.mul %70, %106 : i64
+    %121 = llvm.mul %112, %120 : i64
+    %127 = llvm.mul %116, %126 : i64
+    %131 = llvm.sext %124 : i8 to i32
+    %132 = llvm.sext %130 : i8 to i32
+    %133 = llvm.mul %131, %132 : i32
+    %136 = llvm.sitofp %117 : i32 to f32
+    %144 = llvm.mul %112, %143 : i64
+```
+
+## 3. 完整 Python 多类型 ABI 对拍脚本（`runtime/verify_quant.py`，127 行）
+
+注意：**`sizes` 和 `strides` 永远以“元素个数”为单位**，无论底层元素是 `i8`（1 B）还是 `f32`（4 B）：
 
 ```python
+"""对比 lib_fp32.so 与 lib_int8.so 的权重体积、余弦相似度、最大误差与真实 CPU 延迟。"""
+from __future__ import annotations
+import ctypes
+import time
+from pathlib import Path
+import numpy as np
+
+
 def make_memref_2d(ctype):
     class MR2D(ctypes.Structure):
         _fields_ = [
@@ -19,13 +93,119 @@ def make_memref_2d(ctype):
         ]
     return MR2D
 
+
+def make_memref_1d(ctype):
+    class MR1D(ctypes.Structure):
+        _fields_ = [
+            ("allocated", ctypes.POINTER(ctype)),
+            ("aligned", ctypes.POINTER(ctype)),
+            ("offset", ctypes.c_int64),
+            ("sizes", ctypes.c_int64 * 1),
+            ("strides", ctypes.c_int64 * 1),
+        ]
+    return MR1D
+
+
 MR2DF32 = make_memref_2d(ctypes.c_float)
-MR2DI8  = make_memref_2d(ctypes.c_int8)
+MR2DI8 = make_memref_2d(ctypes.c_int8)
+MR1DF32 = make_memref_1d(ctypes.c_float)
+
+
+def to_2d(arr: np.ndarray, cls, ctype):
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctype))
+    return cls(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
+
+
+def to_1d(arr: np.ndarray):
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    return MR1DF32(ptr, ptr, 0, (ctypes.c_int64 * 1)(arr.shape[0]), (ctypes.c_int64 * 1)(1))
+
+
+def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
+    af, bf = a.ravel().astype(np.float64), b.ravel().astype(np.float64)
+    return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+
+def bench(fn, args, warmup=5, iters=30) -> float:
+    refs = [ctypes.byref(a) for a in args]
+    for _ in range(warmup):
+        fn(*refs)
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn(*refs)
+    t1 = time.perf_counter()
+    return (t1 - t0) * 1000.0 / iters
+
+
+def main() -> None:
+    art = Path(__file__).resolve().parent.parent / "artifacts"
+    x = np.load(art / "x_test.npy")
+    xq = np.load(art / "x_q.npy")
+    w1 = np.load(art / "w1_fp32.npy")
+    w2 = np.load(art / "w2_fp32.npy")
+    w1q = np.load(art / "w1_q.npy")
+    w2q = np.load(art / "w2_q.npy")
+    b1 = np.load(art / "b1.npy")
+    b2 = np.load(art / "b2.npy")
+    golden = np.load(art / "golden_fp32.npy")
+
+    y_fp = np.zeros_like(golden)
+    y_i8 = np.zeros_like(golden)
+
+    lib_fp = ctypes.CDLL(str(art / "lib_fp32.so"))
+    fn_fp = lib_fp._mlir_ciface_mlp_fp32
+    fn_fp.argtypes = [
+        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32),
+        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
+    ]
+    fn_fp.restype = None
+
+    lib_i8 = ctypes.CDLL(str(art / "lib_int8.so"))
+    fn_i8 = lib_i8._mlir_ciface_mlp_int8
+    fn_i8.argtypes = [
+        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32),
+        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
+    ]
+    fn_i8.restype = None
+
+    fp_args = [
+        to_2d(x, MR2DF32, ctypes.c_float), to_2d(w1, MR2DF32, ctypes.c_float), to_1d(b1),
+        to_2d(w2, MR2DF32, ctypes.c_float), to_1d(b2), to_2d(y_fp, MR2DF32, ctypes.c_float),
+    ]
+    i8_args = [
+        to_2d(xq, MR2DI8, ctypes.c_int8), to_2d(w1q, MR2DI8, ctypes.c_int8), to_1d(b1),
+        to_2d(w2q, MR2DI8, ctypes.c_int8), to_1d(b2), to_2d(y_i8, MR2DF32, ctypes.c_float),
+    ]
+
+    t_fp = bench(fn_fp, fp_args)
+    t_i8 = bench(fn_i8, i8_args)
+
+    cos_fp = cosine_sim(y_fp, golden)
+    cos_i8 = cosine_sim(y_i8, golden)
+    err_fp = float(np.max(np.abs(y_fp - golden)))
+    err_i8 = float(np.max(np.abs(y_i8 - golden)))
+
+    fp_w_kib = (w1.nbytes + w2.nbytes) / 1024.0
+    i8_w_kib = (w1q.nbytes + w2q.nbytes) / 1024.0
+
+    print("=== FP32 vs INT8 PTQ 量化编译器实测报告 (128->256->64, B=16) ===")
+    print(f"  [FP32] weights = {fp_w_kib:6.2f} KiB | cosine = {cos_fp:.6f} | max_err = {err_fp:.3e} | avg = {t_fp:.3f} ms")
+    print(f"  [INT8] weights = {i8_w_kib:6.2f} KiB | cosine = {cos_i8:.6f} | max_err = {err_i8:.3e} | avg = {t_i8:.3f} ms")
+    print(f"  权重压缩比 : {fp_w_kib / i8_w_kib:.2f}x")
+    print(f"  CPU 耗时比 : {t_fp / t_i8:.2f}x")
+    if cos_i8 < 0.995 or err_fp >= 1e-4:
+        print("  Result: FAIL")
+        raise SystemExit(1)
+    print("  Result: PASS")
+
+
+if __name__ == "__main__":
+    main()
 ```
 
-注意：**`sizes` 和 `strides` 始终是 `int64_t`（元素个数，不是字节数！）**，无论底层元素是 `i8` 还是 `f32`！
+---
 
-## 2. 动手练习
+## 动手练习
 
 1. 如果误把 `MR2DI8` 的 `strides` 传成了 `{256 * 1, 1}` 和 `{256 * 4, 4}` 两种，哪一种是对的？
 2. 为什么偏置 `b1`、`b2` 通常保留 `float32` 而不压缩成 `int8`？

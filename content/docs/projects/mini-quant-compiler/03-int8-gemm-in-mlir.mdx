@@ -1,37 +1,103 @@
 ---
 title: "03 MLIR 中的 INT8 GEMM"
-description: "拆解标准工业界量化数据流：i8 扩位 i32 乘加累加 → 乘 m1 反量化 → ReLU → 重定量回 i8。"
+description: "完整阅读 71 行 02_int8_mlp.mlir，逐行掌握 extsi → muli → addi → sitofp → dequant → requant。"
 ---
 
 ## 1. 为什么必须用 `i32` 累加？
 
 <Int8GemmAccumDiagram />
 
-两个 `int8` 相乘最大值是 `127 × 127 = 16,129`（早已超出 `int8` 上限 `127`！）；累加 `K = 256` 次最大可达 `4,129,024`，因此必须先用 **`arith.extsi i8 to i32`** 无损扩位，再用 **`i32` 累加器** 保证绝不溢出！
+两个 `int8` 相乘最大值是 `127 × 127 = 16,129`（早已超出 `int8` 上限 `127`！）；累加 `K = 256` 次最大可达 `4,129,024`，因此必须先用 **`arith.extsi i8 to i32`** 无损扩位，再用 **`i32` 累加器**！
 
-## 2. 真实 MLIR 代码（`02_int8_mlp.mlir` 核心片段）
+## 2. 完整 INT8 量化 MLIR 源码（`02_int8_mlp.mlir`，71 行）
 
 ```llvm
-%mid_q = memref.alloca() : memref<16x256xi8>   // 中间激活也省 4×！
+module {
+  func.func @mlp_int8(
+      %Xq: memref<16x128xi8>,
+      %W1q: memref<128x256xi8>,
+      %b1: memref<256xf32>,
+      %W2q: memref<256x64xi8>,
+      %b2: memref<64xf32>,
+      %Y: memref<16x64xf32>) attributes {llvm.emit_c_interface} {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cB = arith.constant 16 : index
+    %cIN = arith.constant 128 : index
+    %cH = arith.constant 256 : index
+    %cOUT = arith.constant 64 : index
+    %izero = arith.constant 0 : i32
+    %fzero = arith.constant 0.0 : f32
+    %c127 = arith.constant 127.0 : f32
+    %m1 = arith.constant 2.1985339427e-05 : f32
+    %m2 = arith.constant 8.8337681748e-06 : f32
+    %inv_sa = arith.constant 5.5705535577e+01 : f32
 
-%acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %izero) -> (i32) {
-  %xq8 = memref.load %Xq[%i, %k] : memref<16x128xi8>
-  %wq8 = memref.load %W1q[%k, %j] : memref<128x256xi8>
-  %x32 = arith.extsi %xq8 : i8 to i32
-  %w32 = arith.extsi %wq8 : i8 to i32
-  %p32 = arith.muli %x32, %w32 : i32
-  %ns  = arith.addi %s, %p32 : i32
-  scf.yield %ns : i32
+    // 中间激活也用 INT8 驻留！(16x256 i8 = 4 KiB，比 FP32 省 4x!)
+    %mid_q = memref.alloca() : memref<16x256xi8>
+
+    // Layer 1: i8 x i8 -> i32 累加 -> 反量化(m1) + b1 -> ReLU -> 重定量(i8)
+    scf.for %i = %c0 to %cB step %c1 {
+      scf.for %j = %c0 to %cH step %c1 {
+        %acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %izero) -> (i32) {
+          %xq8 = memref.load %Xq[%i, %k] : memref<16x128xi8>
+          %wq8 = memref.load %W1q[%k, %j] : memref<128x256xi8>
+          %x32 = arith.extsi %xq8 : i8 to i32
+          %w32 = arith.extsi %wq8 : i8 to i32
+          %p32 = arith.muli %x32, %w32 : i32
+          %ns = arith.addi %s, %p32 : i32
+          scf.yield %ns : i32
+        }
+        %acc_f = arith.sitofp %acc : i32 to f32
+        %deq = arith.mulf %acc_f, %m1 : f32
+        %bv = memref.load %b1[%j] : memref<256xf32>
+        %sum = arith.addf %deq, %bv : f32
+        %relued = arith.maximumf %sum, %fzero : f32
+        %scaled = arith.mulf %relued, %inv_sa : f32
+        %clamped = arith.minimumf %scaled, %c127 : f32
+        %q32 = arith.fptosi %clamped : f32 to i32
+        %q8 = arith.trunci %q32 : i32 to i8
+        memref.store %q8, %mid_q[%i, %j] : memref<16x256xi8>
+      }
+    }
+
+    // Layer 2: i8 x i8 -> i32 累加 -> 反量化(m2) + b2 -> FP32 输出
+    scf.for %i = %c0 to %cB step %c1 {
+      scf.for %j = %c0 to %cOUT step %c1 {
+        %acc = scf.for %k = %c0 to %cH step %c1 iter_args(%s = %izero) -> (i32) {
+          %mq8 = memref.load %mid_q[%i, %k] : memref<16x256xi8>
+          %wq8 = memref.load %W2q[%k, %j] : memref<256x64xi8>
+          %m32 = arith.extsi %mq8 : i8 to i32
+          %w32 = arith.extsi %wq8 : i8 to i32
+          %p32 = arith.muli %m32, %w32 : i32
+          %ns = arith.addi %s, %p32 : i32
+          scf.yield %ns : i32
+        }
+        %acc_f = arith.sitofp %acc : i32 to f32
+        %deq = arith.mulf %acc_f, %m2 : f32
+        %bv = memref.load %b2[%j] : memref<64xf32>
+        %out = arith.addf %deq, %bv : f32
+        memref.store %out, %Y[%i, %j] : memref<16x64xf32>
+      }
+    }
+    return
+  }
 }
-%acc_f   = arith.sitofp %acc : i32 to f32
-%deq     = arith.mulf %acc_f, %m1 : f32
-%relued  = arith.maximumf %sum, %fzero : f32
-%scaled  = arith.mulf %relued, %inv_sa : f32
-%clamped = arith.minimumf %scaled, %c127 : f32
-%q8      = arith.trunci (arith.fptosi %clamped) : i8
 ```
 
-## 3. 动手练习
+## 3. 关键指令对照表
+
+| 指令 | 作用 |
+| --- | --- |
+| `arith.extsi %xq8 : i8 to i32` | 有符号扩位，绝不丢失负数符号 |
+| `arith.muli` + `arith.addi` | 纯整数乘加累加（可映射硬件 VNNI / INT8 Cube） |
+| `arith.sitofp` + `arith.mulf %m1` | 把整数累加结果乘以 `m1 = s_x · s_w1` 反量化回 FP32 |
+| `arith.maximumf %sum, 0.0` | ReLU 激活（结果非负，因此重定量只需上界截断！） |
+| `arith.fptosi` + `arith.trunci : i32 to i8` | 把缩放后的激活值重定量回 `i8`，让中间缓冲也省 **4×**！ |
+
+---
+
+## 动手练习
 
 1. 如果某层 `ReLU` 之前的输出已经经过 `arith.maximumf %sum, %fzero`（非负），那在重定量回 `i8` 时还需要再做 `max(..., -127.0)` 下界截断吗？
 2. 为什么我们在 `emit_int8` 中存的是 `inv_sa = 1.0 / s_act1` 而不是每次除以 `s_act1`？

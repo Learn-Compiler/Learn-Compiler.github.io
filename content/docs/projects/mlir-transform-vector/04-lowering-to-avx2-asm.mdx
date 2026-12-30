@@ -1,32 +1,101 @@
 ---
 title: "04 降级到 AVX2 汇编实证"
-description: "通过 --convert-vector-to-llvm 与 -mavx2 -mfma，用 objdump 亲眼验收真实 vfmadd231ps 机器码。"
+description: "完整展示 Makefile、LLVM 方言 llvm.intr.fma 片段与 objdump 真实 vfmadd231ps 汇编。"
 ---
 
-## 1. 编译命令
+## 1. 完整构建脚本（`labs/04-mlir-transform-vector/Makefile`）
 
-```bash
-mlir-opt-19 03_vector_avx2_matmul.mlir   --convert-vector-to-llvm   --convert-scf-to-cf --expand-strided-metadata --lower-affine   --finalize-memref-to-llvm --convert-arith-to-llvm --convert-func-to-llvm   --convert-cf-to-llvm --reconcile-unrealized-casts > artifacts/vector_llvm.mlir
+```makefile
+# Learn-Compiler Lab 04: Transform Dialect & Vector AVX2 SIMD in MLIR 19
+ART := artifacts
+PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
 
-mlir-translate-19 --mlir-to-llvmir artifacts/vector_llvm.mlir -o artifacts/vector.ll
-clang++-19 -O2 -mavx2 -mfma -shared -fPIC artifacts/vector.ll -o artifacts/lib_vector_avx2.so
+TO_LLVM := \
+  --convert-scf-to-cf \
+  --expand-strided-metadata \
+  --lower-affine \
+  --finalize-memref-to-llvm \
+  --convert-arith-to-llvm \
+  --convert-func-to-llvm \
+  --convert-cf-to-llvm \
+  --reconcile-unrealized-casts
+
+.PHONY: all scalar transform vector bench run clean
+
+all: run
+
+scalar:
+	mkdir -p $(ART)
+	mlir-opt-19 01_scalar_matmul.mlir --convert-linalg-to-loops $(TO_LLVM) > $(ART)/scalar_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/scalar_llvm.mlir -o $(ART)/scalar.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/scalar.ll -o $(ART)/lib_scalar.so
+
+transform:
+	mkdir -p $(ART)
+	mlir-opt-19 02_transform_matmul.mlir \
+	  --transform-interpreter \
+	  --test-transform-dialect-erase-schedule > $(ART)/02_transformed.mlir
+	mlir-opt-19 $(ART)/02_transformed.mlir --convert-linalg-to-loops $(TO_LLVM) > $(ART)/transform_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/transform_llvm.mlir -o $(ART)/transform.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/transform.ll -o $(ART)/lib_transform_tiled.so
+
+vector:
+	mkdir -p $(ART)
+	mlir-opt-19 03_vector_avx2_matmul.mlir \
+	  --convert-vector-to-llvm \
+	  $(TO_LLVM) > $(ART)/vector_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/vector_llvm.mlir -o $(ART)/vector.ll
+	clang++-19 -O2 -mavx2 -mfma -shared -fPIC $(ART)/vector.ll -o $(ART)/lib_vector_avx2.so
+
+bench:
+	$(PY) bench_and_verify.py
+
+run: scalar transform vector bench
+
+clean:
+	rm -rf $(ART)
 ```
 
-## 2. 真实 `objdump -d` 汇编输出
+## 2. `vector_llvm.mlir` 关键片段（`vector.fma` 降级后）
 
-在本机 `Intel Core Ultra 7 251HX` 上，LLVM 甚至自动帮我们做了 **4 路循环展开（unroll 4×）**：
+```llvm
+    %25 = llvm.mlir.undef : vector<8xf32>
+    %27 = llvm.mlir.constant(dense<0.000000e+00> : vector<8xf32>) : vector<8xf32>
+    llvm.store %27, %40 {alignment = 4 : i64} : vector<8xf32>, !llvm.ptr
+    %61 = llvm.load %60 : !llvm.ptr -> f32
+    %62 = llvm.insertelement %61, %25[%24 : i32] : vector<8xf32>
+    %63 = llvm.shufflevector %62, %25 [0, 0, 0, 0, 0, 0, 0, 0] : vector<8xf32> 
+    %70 = llvm.load %69 {alignment = 4 : i64} : !llvm.ptr -> vector<8xf32>
+    %75 = llvm.load %74 {alignment = 4 : i64} : !llvm.ptr -> vector<8xf32>
+    %76 = llvm.intr.fmuladd(%63, %70, %75)  : (vector<8xf32>, vector<8xf32>, vector<8xf32>) -> vector<8xf32>
+    llvm.store %76, %80 {alignment = 4 : i64} : vector<8xf32>, !llvm.ptr
+    %0 = llvm.load %arg0 : !llvm.ptr -> !llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>
+    %8 = llvm.load %arg1 : !llvm.ptr -> !llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>
+    %16 = llvm.load %arg2 : !llvm.ptr -> !llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>
+```
+
+## 3. 真实 `objdump -d lib_vector_avx2.so` 汇编输出
+
+在本机 `Intel Core Ultra 7 251HX` 上，LLVM 自动帮我们做了 **4 路循环展开（unroll 4×）**：
 
 ```asm
-11d0:  vbroadcastss 0x0(%rbp,%rsi,4),%ymm4
-11d7:  vfmadd231ps  -0x60(%rdi),%ymm4,%ymm0
-11e3:  vfmadd231ps  -0x40(%rdi),%ymm4,%ymm1
-11ef:  vfmadd231ps  -0x20(%rdi),%ymm4,%ymm2
-11fb:  vfmadd231ps  (%rdi),%ymm4,%ymm3
+    11d0:	c4 e2 7d 18 64 b5 00 	vbroadcastss 0x0(%rbp,%rsi,4),%ymm4
+    11d7:	c4 e2 5d b8 47 a0    	vfmadd231ps -0x60(%rdi),%ymm4,%ymm0
+    11e3:	c4 e2 5d b8 4f c0    	vfmadd231ps -0x40(%rdi),%ymm4,%ymm1
+    11ef:	c4 e2 5d b8 57 e0    	vfmadd231ps -0x20(%rdi),%ymm4,%ymm2
+    11fb:	c4 e2 5d b8 1f       	vfmadd231ps (%rdi),%ymm4,%ymm3
+    1350:	c4 c2 7d 18 64 b5 00 	vbroadcastss 0x0(%r13,%rsi,4),%ymm4
+    1357:	c4 e2 5d b8 47 a0    	vfmadd231ps -0x60(%rdi),%ymm4,%ymm0
+    1364:	c4 e2 5d b8 4f c0    	vfmadd231ps -0x40(%rdi),%ymm4,%ymm1
+    1371:	c4 e2 5d b8 57 e0    	vfmadd231ps -0x20(%rdi),%ymm4,%ymm2
+    137e:	c4 e2 5d b8 1f       	vfmadd231ps (%rdi),%ymm4,%ymm3
 ```
 
-上面仅仅 5 条指令，就把 `B` 上连续 **32 个 float32** 与广播的 `A[i,k]` 完成了 **32 次乘加（64 FLOPs）**！
+仅仅 5 条指令，就把 `B` 上连续 **32 个 float32** 与广播的 `A[i, k]` 完成了 **32 次乘加（64 FLOPs）**！
 
-## 3. 动手练习
+---
+
+## 动手练习
 
 1. 如果在 `clang++-19` 编译 `vector.ll` 时去掉 `-mavx2 -mfma`，编译会失败吗？会生成什么指令？
 2. 观察 `11d7 ~ 11fb` 的偏移 `-0x60, -0x40, -0x20, 0x0`，为什么相邻两条 `vfmadd231ps` 的内存地址正好相差 `0x20`（32 字节）？

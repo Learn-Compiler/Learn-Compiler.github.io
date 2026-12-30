@@ -1,27 +1,171 @@
 ---
 title: "04 math.exp 降级与 PyTorch SDPA 对拍"
-description: "跑通 --convert-math-to-libm + -lm 编译链，并与 PyTorch 官方 scaled_dot_product_attention 逐元素对拍。"
+description: "完整展示 Makefile、bench_and_verify.py 及 math.exp → expf 的真实 LLVM IR 片段。"
 ---
 
-## 1. 一句话目标 & 解决什么痛点
+## 1. 完整构建脚本（`labs/03-mini-flash-attention/Makefile`）
 
-前面两套项目只用了 `arith` 加减乘，而 Softmax 必须调用超越函数 **`math.exp`**。这一课打通 `math.exp` → `libm`（`expf`）降级链，并与 PyTorch 官方 SDPA 实现完成误差 `< 1e-6` 的严苛对拍。
+```makefile
+# Learn-Compiler Lab 03: mini-flash-attention (Online Softmax & Tiled FlashAttention in MLIR 19)
+ART := artifacts
+PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
 
-## 2. 编译命令（关键 Pass 与链接参数）
+LOWER_FLAGS := \
+  --convert-math-to-libm \
+  --convert-scf-to-cf \
+  --expand-strided-metadata \
+  --lower-affine \
+  --finalize-memref-to-llvm \
+  --convert-arith-to-llvm \
+  --convert-func-to-llvm \
+  --convert-cf-to-llvm \
+  --reconcile-unrealized-casts
 
-```bash
-mlir-opt-19 artifacts/02_flash_attention.mlir   --convert-math-to-libm   --convert-scf-to-cf   --expand-strided-metadata   --lower-affine   --finalize-memref-to-llvm   --convert-arith-to-llvm   --convert-func-to-llvm   --convert-cf-to-llvm   --reconcile-unrealized-casts > artifacts/flash_llvm.mlir
+.PHONY: all emit compile bench run clean
 
-mlir-translate-19 --mlir-to-llvmir artifacts/flash_llvm.mlir -o artifacts/flash.ll
-clang++-19 -O2 -shared -fPIC artifacts/flash.ll -lm -o artifacts/lib_flash_attn.so
+all: run
+
+emit:
+	python3 -B attention_mlir.py --out-dir $(ART)
+
+compile:
+	mlir-opt-19 $(ART)/01_naive_attention.mlir $(LOWER_FLAGS) > $(ART)/naive_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/naive_llvm.mlir -o $(ART)/naive.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/naive.ll -lm -o $(ART)/lib_naive_attn.so
+
+	mlir-opt-19 $(ART)/02_flash_attention.mlir $(LOWER_FLAGS) > $(ART)/flash_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/flash_llvm.mlir -o $(ART)/flash.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/flash.ll -lm -o $(ART)/lib_flash_attn.so
+
+bench:
+	$(PY) bench_and_verify.py \
+	  --naive-so $(ART)/lib_naive_attn.so \
+	  --flash-so $(ART)/lib_flash_attn.so
+
+run: emit compile bench
+
+clean:
+	rm -rf $(ART)
 ```
 
-## 3. 常见坑 & 真实输出
+## 2. 真实 `flash_llvm.mlir` 中的 `expf` 调用片段
 
-- **坑 1：漏加 `--convert-math-to-libm`**：`mlir-translate-19` 会报错找不到 `math` 方言（`math.exp` 无法直接转 LLVM IR）。
-- **坑 2：漏加 `-lm`**：链接 `.so` 时可能出现未定义符号 `expf`（运行期 `ctypes.CDLL` 报 `undefined symbol: expf`）。
+`--convert-math-to-libm` 把高层 `math.exp %m_diff : f32` 转换为标准 C 数学库函数 `expf` 调用：
 
-本机运行 `make -C labs/03-mini-flash-attention run` 真实输出：
+```llvm
+  llvm.func @expf(f32) -> f32 attributes {memory = #llvm.memory_effects<other = none, argMem = none, inaccessibleMem = none>, sym_visibility = "private"}
+    %128 = llvm.fmul %121, %127  : f32
+    %131 = llvm.fmul %114, %39  : f32
+    %159 = llvm.call @expf(%158) : (f32) -> f32
+    %170 = llvm.call @expf(%169) : (f32) -> f32
+    %178 = llvm.fmul %146, %159  : f32
+    %192 = llvm.fmul %191, %159  : f32
+    %209 = llvm.fmul %202, %208  : f32
+```
+
+因此最后 `clang++-19` 链接时必须加上 **`-lm`**！
+
+## 3. 完整 Python 对拍与计时脚本（`bench_and_verify.py`）
+
+```python
+"""对比 Naive Attention 与 FlashAttention (MLIR 原生 .so) 与 PyTorch SDPA 的精度、内存与耗时。"""
+from __future__ import annotations
+import argparse
+import ctypes
+import time
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+
+class MemRef2DF32(ctypes.Structure):
+    _fields_ = [
+        ("allocated", ctypes.POINTER(ctypes.c_float)),
+        ("aligned", ctypes.POINTER(ctypes.c_float)),
+        ("offset", ctypes.c_int64),
+        ("sizes", ctypes.c_int64 * 2),
+        ("strides", ctypes.c_int64 * 2),
+    ]
+
+
+def to_memref(arr: np.ndarray) -> MemRef2DF32:
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    return MemRef2DF32(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
+
+
+def load_fn(so_path: Path, symbol: str):
+    lib = ctypes.CDLL(str(so_path))
+    fn = getattr(lib, symbol)
+    p = ctypes.POINTER(MemRef2DF32)
+    fn.argtypes = [p, p, p, p]
+    fn.restype = None
+    return fn
+
+
+def bench(fn, qm, km, vm, om, warmup: int = 3, iters: int = 15) -> float:
+    for _ in range(warmup):
+        fn(ctypes.byref(qm), ctypes.byref(km), ctypes.byref(vm), ctypes.byref(om))
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn(ctypes.byref(qm), ctypes.byref(km), ctypes.byref(vm), ctypes.byref(om))
+    t1 = time.perf_counter()
+    return (t1 - t0) * 1000.0 / iters
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--naive-so", type=Path, required=True)
+    parser.add_argument("--flash-so", type=Path, required=True)
+    args = parser.parse_args()
+
+    rng = np.random.default_rng(7)
+    S, D, Br, Bc = 256, 64, 32, 32
+    Q = np.ascontiguousarray(rng.standard_normal((S, D), dtype=np.float32))
+    K = np.ascontiguousarray(rng.standard_normal((S, D), dtype=np.float32))
+    V = np.ascontiguousarray(rng.standard_normal((S, D), dtype=np.float32))
+    O_naive = np.zeros((S, D), dtype=np.float32)
+    O_flash = np.zeros((S, D), dtype=np.float32)
+
+    with torch.no_grad():
+        golden = F.scaled_dot_product_attention(
+            torch.from_numpy(Q).unsqueeze(0).unsqueeze(0),
+            torch.from_numpy(K).unsqueeze(0).unsqueeze(0),
+            torch.from_numpy(V).unsqueeze(0).unsqueeze(0),
+        ).squeeze(0).squeeze(0).numpy().astype(np.float32)
+
+    qm, km, vm = to_memref(Q), to_memref(K), to_memref(V)
+    fn_naive = load_fn(args.naive_so, "_mlir_ciface_naive_attention")
+    fn_flash = load_fn(args.flash_so, "_mlir_ciface_flash_attention")
+
+    t_naive = bench(fn_naive, qm, km, vm, to_memref(O_naive))
+    t_flash = bench(fn_flash, qm, km, vm, to_memref(O_flash))
+
+    err_naive = float(np.max(np.abs(O_naive - golden)))
+    err_flash = float(np.max(np.abs(O_flash - golden)))
+    err_nf = float(np.max(np.abs(O_naive - O_flash)))
+
+    naive_buf_kib = (2 * S * S * 4) / 1024.0                # scores + probs
+    flash_buf_kib = ((Br * Bc + 2 * Br + Br * D) * 4) / 1024.0  # s_tile + m_i + l_i + o_tile
+
+    print(f"=== Attention 精度、中间内存与耗时对比 (S={S}, D={D}, Br={Br}, Bc={Bc}) ===")
+    print(f"  [Naive] max_abs_err = {err_naive:.3e} | intermediate = {naive_buf_kib:.2f} KiB | avg = {t_naive:.3f} ms")
+    print(f"  [Flash] max_abs_err = {err_flash:.3e} | intermediate = {flash_buf_kib:.2f} KiB | avg = {t_flash:.3f} ms")
+    print(f"  |Naive - Flash|     = {err_nf:.3e}")
+    print(f"  中间缓冲压缩比       : {naive_buf_kib / flash_buf_kib:.1f}x ({naive_buf_kib:.0f} KiB -> {flash_buf_kib:.2f} KiB)")
+    print(f"  分数块(S vs s_tile) : {(S*S)/(Br*Bc):.0f}x (256 KiB -> 4 KiB)")
+    print(f"  CPU 耗时比          : {t_naive / t_flash:.2f}x")
+    if err_naive >= 1e-4 or err_flash >= 1e-4:
+        print("  Result: FAIL")
+        raise SystemExit(1)
+    print("  Result: PASS")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+## 4. 真实终端输出（`make -C labs/03-mini-flash-attention run`）
 
 ```text
 === Attention 精度、中间内存与耗时对比 (S=256, D=64, Br=32, Bc=32) ===
@@ -34,7 +178,12 @@ clang++-19 -O2 -shared -fPIC artifacts/flash.ll -lm -o artifacts/lib_flash_attn.
   Result: PASS
 ```
 
-## 4. 动手练习
+- **坑 1：漏加 `--convert-math-to-libm`**：`mlir-translate-19` 会报错找不到 `math` 方言。
+- **坑 2：漏加 `-lm`**：运行期 `ctypes.CDLL` 可能报 `undefined symbol: expf`。
+
+---
+
+## 动手练习
 
 1. 如果把 `--convert-math-to-libm` 换成 `--convert-math-to-llvm`，`math.exp` 会降级成什么？有什么好处？
 2. 为什么在本机实测中，FlashAttention 的误差 `2.086e-07` 甚至比 Naive 的 `5.960e-07` 还略小？

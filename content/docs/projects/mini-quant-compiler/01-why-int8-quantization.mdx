@@ -1,6 +1,6 @@
 ---
 title: "01 为什么要做 INT8 量化？"
-description: "从显存容量、带宽墙和整数 MAC 单元出发，掌握对称量化核心公式。"
+description: "掌握对称量化公式，并对比 FP32 MLP 完整 MLIR 基线（01_fp32_mlp.mlir）。"
 ---
 
 ## 1. 核心公式：对称量化（Symmetric Quantization）
@@ -19,9 +19,73 @@ x̂     = q * scale                           // dequantized float32
 X @ W ≈ (X_q · s_x) @ (W_q · s_w) = (X_q @ W_q) · (s_x · s_w)
 ```
 
-**关键洞察**：可以把浮点缩放因子 **`m = s_x · s_w`** 完全提到矩阵乘**外面**！内层循环只需要做纯粹的整数乘加！
+浮点缩放因子 **`m = s_x · s_w`** 可以完全提到内循环**外面**！
 
-## 2. 动手练习
+## 2. 完整 FP32 基线实现（`01_fp32_mlp.mlir`，53 行）
+
+在量化之前，先看清楚我们要替换的 FP32 基线：
+
+```llvm
+module {
+  func.func @mlp_fp32(
+      %X: memref<16x128xf32>,
+      %W1: memref<128x256xf32>,
+      %b1: memref<256xf32>,
+      %W2: memref<256x64xf32>,
+      %b2: memref<64xf32>,
+      %Y: memref<16x64xf32>) attributes {llvm.emit_c_interface} {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cB = arith.constant 16 : index
+    %cIN = arith.constant 128 : index
+    %cH = arith.constant 256 : index
+    %cOUT = arith.constant 64 : index
+    %zero = arith.constant 0.0 : f32
+
+    %mid = memref.alloca() : memref<16x256xf32>
+
+    // Layer 1: ReLU(X @ W1 + b1)
+    scf.for %i = %c0 to %cB step %c1 {
+      scf.for %j = %c0 to %cH step %c1 {
+        %acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %zero) -> (f32) {
+          %xv = memref.load %X[%i, %k] : memref<16x128xf32>
+          %wv = memref.load %W1[%k, %j] : memref<128x256xf32>
+          %p = arith.mulf %xv, %wv : f32
+          %ns = arith.addf %s, %p : f32
+          scf.yield %ns : f32
+        }
+        %bv = memref.load %b1[%j] : memref<256xf32>
+        %sum = arith.addf %acc, %bv : f32
+        %r = arith.maximumf %sum, %zero : f32
+        memref.store %r, %mid[%i, %j] : memref<16x256xf32>
+      }
+    }
+
+    // Layer 2: mid @ W2 + b2
+    scf.for %i = %c0 to %cB step %c1 {
+      scf.for %j = %c0 to %cOUT step %c1 {
+        %acc = scf.for %k = %c0 to %cH step %c1 iter_args(%s = %zero) -> (f32) {
+          %mv = memref.load %mid[%i, %k] : memref<16x256xf32>
+          %wv = memref.load %W2[%k, %j] : memref<256x64xf32>
+          %p = arith.mulf %mv, %wv : f32
+          %ns = arith.addf %s, %p : f32
+          scf.yield %ns : f32
+        }
+        %bv = memref.load %b2[%j] : memref<64xf32>
+        %sum = arith.addf %acc, %bv : f32
+        memref.store %sum, %Y[%i, %j] : memref<16x64xf32>
+      }
+    }
+    return
+  }
+}
+```
+
+下一课开始，我们把 `W1`、`W2`、输入 `X` 和中间激活 `mid` 全部压缩成 **`int8`（体积直降 4 倍）**！
+
+---
+
+## 动手练习
 
 1. 如果某个权重张量元素全部落在 `[-0.254, 0.254]`，它的对称量化 `scale` 是多少？值 `0.100` 会量化成哪个整数？
 2. 为什么对称量化（`zero_point = 0`）比非对称量化在硬件 GEMM 上更省计算？

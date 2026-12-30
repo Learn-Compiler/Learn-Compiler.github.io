@@ -1,28 +1,58 @@
 ---
 title: "05 性能复盘与华为 PyPTO AIC/AIV 映射"
-description: "把 FlashAttention 串回 mini-pypto 的 AIC/AIV 双核流水线，看懂工业界大模型加速的核心秘密。"
+description: "把 FlashAttention 串回 mini-pypto 的 AIC/AIV 双核流水线，并附伪 DSL 与调参复现命令。"
 ---
 
-## 1. 一句话目标 & 复盘
+## 1. 实测指标复盘
 
-`S=256, D=64` 虽然很小，我们已经实测看到：
-- **中间内存压缩 `41.8×`**（`512 KiB → 12.25 KiB`）；
+`S=256, D=64, Br=32, Bc=32` 真实运行在 `Intel Core Ultra 7 251HX` 上：
+- **中间内存压缩 `41.8×`**（`512.00 KiB → 12.25 KiB`）；
 - **分数块压缩 `64×`**（`256 KiB → 4 KiB`）；
-- **CPU 端直接提速 `1.28×`**（`2.470 ms → 1.927 ms`），且在长序列（`S=2K/8K`）和带宽受限的 GPU/NPU 上加速比会进一步扩大！
+- **CPU 端直接提速 `1.28×`**（`2.470 ms → 1.927 ms`）；
+- **vs PyTorch SDPA 误差**：`2.086e-07`（甚至比 Naive 的 `5.960e-07` 更低！）。
 
-## 2. 如何映射回华为 PyPTO（`AIC` / `AIV` 协同）
+## 2. 如何写成华为 PyPTO 风格的 Tile DSL 核函数？
 
-把 `02_flash_attention.mlir` 的每个 `j0` 循环体拆开，你会发现它天然就是 **昇腾双核流水线的教科书案例**：
+如果把上面的 `02_flash_attention.mlir` 用 `mini-pypto` 风格的 Tile DSL 表达，它恰好是一条**教科书级 AIC ↔ AIV 交替流水线**：
+
+```python
+@pypto.kernel(tile_shape=(32, 32))
+def flash_attention_kernel(Q, K, V, O):
+    for i0 in range(0, 256, 32):
+        q_t = pypto.tload(Q[i0:i0+32, :], space="l1")
+        m_i, l_i, o_t = init_state()                 # 常驻 UB (12.25 KiB)
+        for j0 in range(0, 256, 32):
+            k_t = pypto.tload(K[j0:j0+32, :], space="l1")   # Ping-Pong 预取
+            s_t = pypto.tmatmul(q_t, k_t.T) * 0.125         # [AIC] Cube
+            # --- tsync (AIC -> AIV) ---
+            m_new, alpha, p_t, l_i = online_softmax(s_t, m_i, l_i)  # [AIV] Vector
+            # --- tsync (AIV -> AIC) ---
+            v_t = pypto.tload(V[j0:j0+32, :], space="l1")
+            o_t = o_t * alpha + pypto.tmatmul(p_t, v_t)     # [AIV 缩放 + AIC]
+            m_i = m_new
+        pypto.tstore(o_t / l_i, O[i0:i0+32, :])      # 仅最终写回 1 次 GM!
+```
 
 | FlashAttention 子步骤 | 对应核心 | 同步与优化 |
 | --- | --- | --- |
-| `S_ij = Q_i @ K_j^T` | **AIC（Cube）** | 读取 L1 中双缓冲预取的 `K_j` |
+| `S_ij = Q_i @ K_j^T` | **AIC（Cube）** | L1 双缓冲预取 `K_j` |
 | `tsync (AIC → AIV)` | 跨核事件 | 仅传递 `32×32`（`4 KiB`）小块 |
 | `m_new / alpha / exp / l_new` | **AIV（Vector）** | 完全在 UB 内向量化执行 |
 | `tsync (AIV → AIC)` | 跨核事件 | 将 `P_ij` 交给 AIC |
-| `O_i = O_i * alpha + P_ij @ V_j` | **AIV 缩放 + AIC 乘加** | Ping-Pong 与下一块 `K_{j+1}` / `V_{j+1}` 重叠 |
+| `O_i = O_i * alpha + P_ij @ V_j` | **AIV 缩放 + AIC 乘加** | Ping-Pong 与下一块 `K_{j+1}/V_{j+1}` 重叠 |
 
-## 3. 动手练习
+## 3. 动手尝试不同分块参数
+
+只需改 `labs/03-mini-flash-attention/attention_mlir.py` 顶部的 `BR` / `BC` 和 `bench_and_verify.py` 中的对应常量，重新跑：
+
+```bash
+cd labs/03-mini-flash-attention
+make run
+```
+
+---
+
+## 动手练习
 
 1. 如果把 `Br=32, Bc=32` 改成 `Br=64, Bc=64`（`D=64`），`FlashAttention` 的中间缓冲区 `s_tile + o_tile + m_i + l_i` 总共需要多少 KiB？
 2. 思考：为什么在真实的 **FlashAttention-2** 中，通常只在最外层把 `Q` 分块并放到不同核上并行，而把 `K/V` 循环放内层？

@@ -1,32 +1,71 @@
 ---
 title: "03 显式 vector 方言核函数"
-description: "用 vector<8xf32> 直接对齐 AVX2 256-bit 寄存器，写出 100% 可控的 SIMD 乘加内循环。"
+description: "完整阅读 42 行 03_vector_avx2_matmul.mlir，对齐 AVX2 256-bit 寄存器写出可控 SIMD 乘加。"
 ---
 
 ## 1. 核心概念与直觉
 
 <VectorAvx2LaneDiagram />
 
-`Transform` 已经让我们拿到了 `7.77×`，但注意刚才 `objdump` 显示 `lib_transform_tiled.so` 的 `vfmadd = 0`。这一课我们用 MLIR 官方 **`vector` 方言**，显式告诉编译器：**“每一拍打包 8 个 float32 一起算 FMA！”**
+`Transform` 已经让我们拿到了 `7.77×`，但 `objdump` 显示 `lib_transform_tiled.so` 的 `vfmadd = 0`。这一课我们用 MLIR 官方 **`vector` 方言**，显式告诉编译器：**“每一拍打包 8 个 `float32` 一起算 FMA！”**
 
-## 2. 最小可运行代码（`03_vector_avx2_matmul.mlir` 核心片段）
+## 2. 完整可运行源码（`03_vector_avx2_matmul.mlir`，42 行）
 
 ```llvm
-scf.for %i = %i0 to %i_end step %c1 {
-  scf.for %k = %k0 to %k_end step %c1 {
-    %a_scalar = memref.load %A[%i, %k] : memref<256x256xf32>
-    %a_vec    = vector.broadcast %a_scalar : f32 to vector<8xf32>
-    scf.for %j = %j0 to %j_end step %c8 {
-      %b_vec = vector.load %B[%k, %j] : memref<256x256xf32>, vector<8xf32>
-      %c_vec = vector.load %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
-      %acc   = vector.fma %a_vec, %b_vec, %c_vec : vector<8xf32>
-      vector.store %acc, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+// Explicit MLIR vector dialect matmul kernel targeting 256-bit AVX2+FMA (vector<8xf32>)
+module {
+  func.func @matmul_vector(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %c32 = arith.constant 32 : index
+    %c256 = arith.constant 256 : index
+    %zero_vec = arith.constant dense<0.0> : vector<8xf32>
+
+    // 先清零输出矩阵（按 8 个 float 向量化清零）
+    scf.for %i = %c0 to %c256 step %c1 {
+      scf.for %j = %c0 to %c256 step %c8 {
+        vector.store %zero_vec, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+      }
     }
+
+    // 32x32x32 分块 + i-k-j 顺序 + 显式 vector<8xf32> FMA (映射到 AVX2 vfmadd231ps!)
+    scf.for %i0 = %c0 to %c256 step %c32 {
+      scf.for %k0 = %c0 to %c256 step %c32 {
+        scf.for %j0 = %c0 to %c256 step %c32 {
+          %i_end = arith.addi %i0, %c32 : index
+          %k_end = arith.addi %k0, %c32 : index
+          %j_end = arith.addi %j0, %c32 : index
+          scf.for %i = %i0 to %i_end step %c1 {
+            scf.for %k = %k0 to %k_end step %c1 {
+              %a_scalar = memref.load %A[%i, %k] : memref<256x256xf32>
+              %a_vec = vector.broadcast %a_scalar : f32 to vector<8xf32>
+              scf.for %j = %j0 to %j_end step %c8 {
+                %b_vec = vector.load %B[%k, %j] : memref<256x256xf32>, vector<8xf32>
+                %c_vec = vector.load %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+                %acc = vector.fma %a_vec, %b_vec, %c_vec : vector<8xf32>
+                vector.store %acc, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+              }
+            }
+          }
+        }
+      }
+    }
+    return
   }
 }
 ```
 
-## 3. 动手练习
+## 3. 关键指令逐行讲解
+
+1. **`%zero_vec = arith.constant dense<0.0> : vector<8xf32>`**：一条常量指令初始化 8 个 float（32 字节），清零循环步长 `%c8`；
+2. **`vector.broadcast %a_scalar : f32 to vector<8xf32>`**：把单个 `A[i, k]` 广播填满整条 256-bit `%ymm` 寄存器；
+3. **`vector.load`**：沿 `j` 方向连续读取 8 个相邻 float32（无 gather 开销！）；
+4. **`vector.fma %a_vec, %b_vec, %c_vec`**：融合乘加（只做 1 次舍入，精度更好、吞吐更高），直接映射 AVX2 **`vfmadd231ps`**！
+
+---
+
+## 动手练习
 
 1. 如果目标机器是 **AVX-512**（`512-bit` 寄存器），应该把 `vector<8xf32>` 和内层步长 `%c8` 改成什么？
 2. 为什么内层向量化必须沿着 `j` 方向（`step 8`），而不能沿着 `k` 方向连续 `vector.load B[k, j]`？

@@ -1,18 +1,66 @@
 ---
 title: "01 算法与调度解耦：Transform 哲学"
-description: "对比手写 C++ Pass 与 MLIR Transform Dialect，理解 Halide / TVM 思想在 MLIR 中的落地。"
+description: "对比 Payload IR 与 Transform IR 两份完整源码，理解 Halide / TVM 思想在 MLIR 中的落地。"
 ---
 
 ## 1. 一句话目标 & 解决什么痛点
 
-在前面 `mini-pypto` 中，每想改一次分块或循环顺序，就要**改 C++ 代码 → 重编 `mini-pypto-opt`**。  
+在 `mini-pypto` 中，每想改一次分块或循环顺序，就要**改 C++ Pass → 重新编译 `mini-pypto-opt`**。  
 **MLIR Transform Dialect** 把 **“算什么（Payload IR）”** 和 **“怎么调度（Transform IR）”** 彻底分开——调优专家只需改几行声明式 `.mlir` 剧本！
 
 ## 2. 核心架构图
 
 <TransformScheduleDiagram />
 
-## 3. 动手练习
+## 3. 完整源码对照：`01_scalar_matmul.mlir` vs `02_transform_matmul.mlir`
+
+**基线标量版（`01_scalar_matmul.mlir`）**：
+
+```llvm
+module {
+  func.func @matmul_scalar(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%C : memref<256x256xf32>)
+    linalg.matmul ins(%A, %B : memref<256x256xf32>, memref<256x256xf32>) outs(%C : memref<256x256xf32>)
+    return
+  }
+}
+```
+
+**带 Transform 调度剧本版（`02_transform_matmul.mlir`）**——注意计算函数正文**完全一样**，多出来的只是下面独立的 `transform.named_sequence`：
+
+```llvm
+module attributes {transform.with_named_sequence} {
+  func.func @matmul_tiled(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%C : memref<256x256xf32>)
+    linalg.matmul ins(%A, %B : memref<256x256xf32>, memref<256x256xf32>) outs(%C : memref<256x256xf32>)
+    return
+  }
+
+  // Transform Dialect 声明式调度：算法与调度彻底分离！
+  transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
+    %mm = transform.structured.match ops{["linalg.matmul"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+
+    // 1) 按 32x32x32 分块，让子矩阵常驻 L1d 缓存
+    %tiled, %l0, %l1, %l2 = transform.structured.tile_using_for %mm tile_sizes [32, 32, 32]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+
+    // 2) 把块内 linalg.matmul 泛化为 linalg.generic，再重排循环为 i-k-j
+    %gen = transform.structured.generalize %tiled
+      : (!transform.any_op) -> !transform.any_op
+    %inter = transform.structured.interchange %gen iterator_interchange = [0, 2, 1]
+      : (!transform.any_op) -> !transform.any_op
+
+    transform.yield
+  }
+}
+```
+
+---
+
+## 动手练习
 
 1. 如果同一份 `matmul` 要分别跑在 L1d 为 `32 KiB` 的 x86 CPU 和 L1d 为 `256 KiB` 的服务器上，使用 Transform Dialect 需要改动 Payload IR 吗？
 2. 为什么我们在 `Transform` 脚本里经常搭配 `--test-transform-dialect-erase-schedule`？

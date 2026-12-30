@@ -10,6 +10,7 @@
     "04-tile-fusion-eliminating-gm-traffic",
     "05-aic-aiv-scheduling-and-tsync",
     "06-double-buffer-pipeline",
-    "07-lowering-benchmark-and-verification"
+    "07-lowering-benchmark-and-verification",
+    "examples"
   ]
 }

@@ -1,0 +1,274 @@
+---
+title: "完整源码实验室（5 份文件）"
+description: "Transform Dialect 与 AVX2 向量化 全套可运行源码在线浏览与一键复制，均来自 labs/04-mlir-transform-vector/ 实测版本。"
+---
+
+> 以下全部 **5 份**源码均由 `labs/04-mlir-transform-vector/` 实测目录原文同步生成，可直接在线复制或对照章节阅读。
+> GitHub 目录：[Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/04-mlir-transform-vector](https://github.com/Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/04-mlir-transform-vector)
+
+## 文件索引
+
+| 文件路径 | 语言 | 行数 |
+| --- | --- | --- |
+| [`01_scalar_matmul.mlir`](#01-scalar-matmul-mlir) | `llvm` | 8 |
+| [`02_transform_matmul.mlir`](#02-transform-matmul-mlir) | `llvm` | 26 |
+| [`03_vector_avx2_matmul.mlir`](#03-vector-avx2-matmul-mlir) | `llvm` | 42 |
+| [`Makefile`](#makefile) | `makefile` | 48 |
+| [`bench_and_verify.py`](#bench-and-verify-py) | `python` | 79 |
+
+---
+
+## 一键运行命令
+
+```bash
+cd labs/04-mlir-transform-vector
+make run
+```
+
+---
+
+## `01_scalar_matmul.mlir` [#01-scalar-matmul-mlir]
+
+GitHub 原文件：[`labs/04-mlir-transform-vector/01_scalar_matmul.mlir`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/01_scalar_matmul.mlir)
+
+```llvm
+module {
+  func.func @matmul_scalar(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%C : memref<256x256xf32>)
+    linalg.matmul ins(%A, %B : memref<256x256xf32>, memref<256x256xf32>) outs(%C : memref<256x256xf32>)
+    return
+  }
+}
+```
+
+---
+
+## `02_transform_matmul.mlir` [#02-transform-matmul-mlir]
+
+GitHub 原文件：[`labs/04-mlir-transform-vector/02_transform_matmul.mlir`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/02_transform_matmul.mlir)
+
+```llvm
+module attributes {transform.with_named_sequence} {
+  func.func @matmul_tiled(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%C : memref<256x256xf32>)
+    linalg.matmul ins(%A, %B : memref<256x256xf32>, memref<256x256xf32>) outs(%C : memref<256x256xf32>)
+    return
+  }
+
+  // Transform Dialect 声明式调度：算法与调度彻底分离！
+  transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
+    %mm = transform.structured.match ops{["linalg.matmul"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+
+    // 1) 按 32x32x32 分块，让子矩阵常驻 L1d 缓存
+    %tiled, %l0, %l1, %l2 = transform.structured.tile_using_for %mm tile_sizes [32, 32, 32]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+
+    // 2) 把块内 linalg.matmul 泛化为 linalg.generic，再重排循环为 i-k-j
+    %gen = transform.structured.generalize %tiled
+      : (!transform.any_op) -> !transform.any_op
+    %inter = transform.structured.interchange %gen iterator_interchange = [0, 2, 1]
+      : (!transform.any_op) -> !transform.any_op
+
+    transform.yield
+  }
+}
+```
+
+---
+
+## `03_vector_avx2_matmul.mlir` [#03-vector-avx2-matmul-mlir]
+
+GitHub 原文件：[`labs/04-mlir-transform-vector/03_vector_avx2_matmul.mlir`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/03_vector_avx2_matmul.mlir)
+
+```llvm
+// Explicit MLIR vector dialect matmul kernel targeting 256-bit AVX2+FMA (vector<8xf32>)
+module {
+  func.func @matmul_vector(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c8 = arith.constant 8 : index
+    %c32 = arith.constant 32 : index
+    %c256 = arith.constant 256 : index
+    %zero_vec = arith.constant dense<0.0> : vector<8xf32>
+
+    // 先清零输出矩阵（按 8 个 float 向量化清零）
+    scf.for %i = %c0 to %c256 step %c1 {
+      scf.for %j = %c0 to %c256 step %c8 {
+        vector.store %zero_vec, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+      }
+    }
+
+    // 32x32x32 分块 + i-k-j 顺序 + 显式 vector<8xf32> FMA (映射到 AVX2 vfmadd231ps!)
+    scf.for %i0 = %c0 to %c256 step %c32 {
+      scf.for %k0 = %c0 to %c256 step %c32 {
+        scf.for %j0 = %c0 to %c256 step %c32 {
+          %i_end = arith.addi %i0, %c32 : index
+          %k_end = arith.addi %k0, %c32 : index
+          %j_end = arith.addi %j0, %c32 : index
+          scf.for %i = %i0 to %i_end step %c1 {
+            scf.for %k = %k0 to %k_end step %c1 {
+              %a_scalar = memref.load %A[%i, %k] : memref<256x256xf32>
+              %a_vec = vector.broadcast %a_scalar : f32 to vector<8xf32>
+              scf.for %j = %j0 to %j_end step %c8 {
+                %b_vec = vector.load %B[%k, %j] : memref<256x256xf32>, vector<8xf32>
+                %c_vec = vector.load %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+                %acc = vector.fma %a_vec, %b_vec, %c_vec : vector<8xf32>
+                vector.store %acc, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+              }
+            }
+          }
+        }
+      }
+    }
+    return
+  }
+}
+```
+
+---
+
+## `Makefile` [#makefile]
+
+GitHub 原文件：[`labs/04-mlir-transform-vector/Makefile`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/Makefile)
+
+```makefile
+# Learn-Compiler Lab 04: Transform Dialect & Vector AVX2 SIMD in MLIR 19
+ART := artifacts
+PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
+
+TO_LLVM := \
+  --convert-scf-to-cf \
+  --expand-strided-metadata \
+  --lower-affine \
+  --finalize-memref-to-llvm \
+  --convert-arith-to-llvm \
+  --convert-func-to-llvm \
+  --convert-cf-to-llvm \
+  --reconcile-unrealized-casts
+
+.PHONY: all scalar transform vector bench run clean
+
+all: run
+
+scalar:
+	mkdir -p $(ART)
+	mlir-opt-19 01_scalar_matmul.mlir --convert-linalg-to-loops $(TO_LLVM) > $(ART)/scalar_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/scalar_llvm.mlir -o $(ART)/scalar.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/scalar.ll -o $(ART)/lib_scalar.so
+
+transform:
+	mkdir -p $(ART)
+	mlir-opt-19 02_transform_matmul.mlir \
+	  --transform-interpreter \
+	  --test-transform-dialect-erase-schedule > $(ART)/02_transformed.mlir
+	mlir-opt-19 $(ART)/02_transformed.mlir --convert-linalg-to-loops $(TO_LLVM) > $(ART)/transform_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/transform_llvm.mlir -o $(ART)/transform.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/transform.ll -o $(ART)/lib_transform_tiled.so
+
+vector:
+	mkdir -p $(ART)
+	mlir-opt-19 03_vector_avx2_matmul.mlir \
+	  --convert-vector-to-llvm \
+	  $(TO_LLVM) > $(ART)/vector_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/vector_llvm.mlir -o $(ART)/vector.ll
+	clang++-19 -O2 -mavx2 -mfma -shared -fPIC $(ART)/vector.ll -o $(ART)/lib_vector_avx2.so
+
+bench:
+	$(PY) bench_and_verify.py
+
+run: scalar transform vector bench
+
+clean:
+	rm -rf $(ART)
+```
+
+---
+
+## `bench_and_verify.py` [#bench-and-verify-py]
+
+GitHub 原文件：[`labs/04-mlir-transform-vector/bench_and_verify.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/bench_and_verify.py)
+
+```python
+"""对比 Scalar vs Transform Tiled vs Explicit AVX2 Vector 三档 MatMul 的精度、耗时与汇编指令数。"""
+from __future__ import annotations
+import ctypes
+import subprocess
+import time
+from pathlib import Path
+import numpy as np
+
+
+class MemRef2DF32(ctypes.Structure):
+    _fields_ = [
+        ("allocated", ctypes.POINTER(ctypes.c_float)),
+        ("aligned", ctypes.POINTER(ctypes.c_float)),
+        ("offset", ctypes.c_int64),
+        ("sizes", ctypes.c_int64 * 2),
+        ("strides", ctypes.c_int64 * 2),
+    ]
+
+
+def to_m(arr: np.ndarray) -> MemRef2DF32:
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    return MemRef2DF32(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
+
+
+def bench(so_path: Path, sym: str, A, B, C, warmup=3, iters=20) -> float:
+    lib = ctypes.CDLL(str(so_path))
+    fn = getattr(lib, sym)
+    p = ctypes.POINTER(MemRef2DF32)
+    fn.argtypes = [p, p, p]
+    fn.restype = None
+    am, bm, cm = to_m(A), to_m(B), to_m(C)
+    for _ in range(warmup):
+        fn(ctypes.byref(am), ctypes.byref(bm), ctypes.byref(cm))
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn(ctypes.byref(am), ctypes.byref(bm), ctypes.byref(cm))
+    t1 = time.perf_counter()
+    return (t1 - t0) * 1000.0 / iters
+
+
+def count_asm(so_path: Path) -> tuple[int, int]:
+    asm = subprocess.run(["objdump", "-d", str(so_path)], stdout=subprocess.PIPE, text=True).stdout
+    vfmadd = sum(1 for l in asm.splitlines() if "vfmadd" in l)
+    ymm = sum(1 for l in asm.splitlines() if "%ymm" in l)
+    return vfmadd, ymm
+
+
+def main() -> None:
+    art = Path(__file__).resolve().parent / "artifacts"
+    rng = np.random.default_rng(123)
+    A = np.ascontiguousarray(rng.standard_normal((256, 256), dtype=np.float32))
+    B = np.ascontiguousarray(rng.standard_normal((256, 256), dtype=np.float32))
+    golden = (A @ B).astype(np.float32)
+
+    cases = [
+        ("Scalar (linalg->loops)", art / "lib_scalar.so", "_mlir_ciface_matmul_scalar"),
+        ("Transform Tiled (32x32x32 i-k-j)", art / "lib_transform_tiled.so", "_mlir_ciface_matmul_tiled"),
+        ("Explicit Vector<8xf32> (AVX2+FMA)", art / "lib_vector_avx2.so", "_mlir_ciface_matmul_vector"),
+    ]
+
+    print("=== 三档 MatMul 编译优化实测对比 (256x256 f32, iters=20) ===")
+    base_ms = None
+    for label, so, sym in cases:
+        C = np.zeros((256, 256), dtype=np.float32)
+        ms = bench(so, sym, A, B, C)
+        err = float(np.max(np.abs(C - golden)))
+        vfmadd, ymm = count_asm(so)
+        if base_ms is None:
+            base_ms = ms
+        sp = base_ms / ms
+        print(f"  [{label:34s}] {ms:6.3f} ms | {sp:5.2f}x | err={err:.3e} | vfmadd={vfmadd:2d} | ymm_lines={ymm:2d}")
+        if err >= 1e-4:
+            print("  Result: FAIL")
+            raise SystemExit(1)
+    print("  Result: PASS")
+
+
+if __name__ == "__main__":
+    main()
+```

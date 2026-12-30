@@ -8,6 +8,7 @@
     "02-transform-dialect-tiling",
     "03-vector-dialect-simd",
     "04-lowering-to-avx2-asm",
-    "05-three-tier-benchmark"
+    "05-three-tier-benchmark",
+    "examples"
   ]
 }

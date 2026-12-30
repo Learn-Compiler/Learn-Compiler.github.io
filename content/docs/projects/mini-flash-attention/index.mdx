@@ -3,6 +3,9 @@ title: "mini-flash-attention 实战总览"
 description: "用 MLIR 19 手写 Naive Attention 与分块 FlashAttention，亲眼验证 O(S²) → O(Br·Bc) 内存压缩。"
 ---
 
+> **💻 完整源码实验室**：点击 **[在线查看并复制全部 3 份可运行源码](/docs/projects/mini-flash-attention/examples)**（同步自仓库 `labs/03-mini-flash-attention/`）。
+
+
 > **前置知识**：建议先过一遍 [mini-pypto：自研 MLIR Tile DSL 实战](/docs/projects/mini-pypto)。  
 > **实测环境**：Ubuntu WSL · **LLVM/MLIR 19.1.7** · `Intel Core Ultra 7 251HX` · PyTorch `F.scaled_dot_product_attention`。  
 > **完整源码**：仓库 `labs/03-mini-flash-attention/`（一键 `make run`）。

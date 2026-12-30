@@ -1,0 +1,1023 @@
+---
+title: "完整源码实验室（12 份文件）"
+description: "MLIR 端到端模型编译器 全套可运行源码在线浏览与一键复制，均来自 labs/01-mini-model-compiler/ 实测版本。"
+---
+
+> 以下全部 **12 份**源码均由 `labs/01-mini-model-compiler/` 实测目录原文同步生成，可直接在线复制或对照章节阅读。
+> GitHub 目录：[Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/01-mini-model-compiler](https://github.com/Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/01-mini-model-compiler)
+
+## 文件索引
+
+| 文件路径 | 语言 | 行数 |
+| --- | --- | --- |
+| [`Makefile`](#makefile) | `makefile` | 67 |
+| [`compiler/compile_pipeline.py`](#compiler-compile-pipeline-py) | `python` | 119 |
+| [`compiler/mini_opt/CMakeLists.txt`](#compiler-mini-opt-cmakelists-txt) | `cmake` | 42 |
+| [`compiler/mini_opt/MiniModelPass.cpp`](#compiler-mini-opt-minimodelpass-cpp) | `cpp` | 65 |
+| [`compiler/mini_opt/mini_modelc_opt.cpp`](#compiler-mini-opt-mini-modelc-opt-cpp) | `cpp` | 26 |
+| [`frontend/onnx_to_tosa.py`](#frontend-onnx-to-tosa-py) | `python` | 115 |
+| [`frontend/pytorch_to_tosa.py`](#frontend-pytorch-to-tosa-py) | `python` | 91 |
+| [`frontend/tosa_emitter.py`](#frontend-tosa-emitter-py) | `python` | 142 |
+| [`models/export_models.py`](#models-export-models-py) | `python` | 76 |
+| [`requirements.txt`](#requirements-txt) | `text` | 4 |
+| [`runtime/run_and_verify.py`](#runtime-run-and-verify-py) | `python` | 98 |
+| [`runtime/runner.cpp`](#runtime-runner-cpp) | `cpp` | 37 |
+
+---
+
+## 一键运行命令
+
+```bash
+cd labs/01-mini-model-compiler
+make run
+```
+
+---
+
+## `Makefile` [#makefile]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/Makefile`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/Makefile)
+
+```makefile
+# Learn-Compiler Lab 01: Mini MLIR Model Compiler (ONNX & PyTorch -> LLVM -> Native)
+VENV     := .venv
+PY       := $(VENV)/bin/python -B
+ART      := artifacts
+MINI_OPT := compiler/mini_opt/build/mini_modelc_opt
+
+.PHONY: all setup export build-opt compile-onnx compile-pytorch verify cpp-runner run clean
+
+all: run
+
+setup:
+	python3 -m venv $(VENV)
+	$(VENV)/bin/pip install --upgrade pip -q
+	$(VENV)/bin/pip install --no-cache-dir -q numpy onnx onnxruntime
+	$(VENV)/bin/pip install --no-cache-dir -q torch --index-url https://download.pytorch.org/whl/cpu
+
+export:
+	$(PY) models/export_models.py
+
+build-opt:
+	cmake -S compiler/mini_opt -B compiler/mini_opt/build -G Ninja \
+	  -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir \
+	  -DCMAKE_BUILD_TYPE=Release
+	cmake --build compiler/mini_opt/build -j$$(nproc)
+
+compile-onnx:
+	$(PY) frontend/onnx_to_tosa.py --onnx $(ART)/mini_mlp.onnx --out $(ART)/onnx/00_from_onnx.mlir
+	$(PY) compiler/compile_pipeline.py \
+	  --input-mlir $(ART)/onnx/00_from_onnx.mlir \
+	  --out-dir $(ART)/onnx \
+	  --name onnx \
+	  --mini-opt $(MINI_OPT)
+
+compile-pytorch:
+	$(PY) frontend/pytorch_to_tosa.py \
+	  --state $(ART)/mini_mlp_state.pt \
+	  --input $(ART)/input.npy \
+	  --out $(ART)/pytorch/00_from_pytorch.mlir
+	$(PY) compiler/compile_pipeline.py \
+	  --input-mlir $(ART)/pytorch/00_from_pytorch.mlir \
+	  --out-dir $(ART)/pytorch \
+	  --name pytorch \
+	  --mini-opt $(MINI_OPT)
+
+verify:
+	$(PY) runtime/run_and_verify.py \
+	  --so $(ART)/onnx/libmodel_onnx.so \
+	  --label ONNX \
+	  --input $(ART)/input.npy \
+	  --golden-pt $(ART)/golden_pytorch.npy \
+	  --golden-ort $(ART)/golden_ort.npy
+	$(PY) runtime/run_and_verify.py \
+	  --so $(ART)/pytorch/libmodel_pytorch.so \
+	  --label PyTorch \
+	  --input $(ART)/input.npy \
+	  --golden-pt $(ART)/golden_pytorch.npy \
+	  --golden-ort $(ART)/golden_ort.npy
+
+cpp-runner:
+	clang++-19 -std=c++17 -O2 runtime/runner.cpp $(ART)/onnx/libmodel_onnx.so \
+	  -Wl,-rpath,'$$ORIGIN' -o $(ART)/onnx/run_model
+	$(ART)/onnx/run_model
+
+run: export build-opt compile-onnx compile-pytorch verify cpp-runner
+
+clean:
+	rm -rf $(ART) compiler/mini_opt/build
+```
+
+---
+
+## `compiler/compile_pipeline.py` [#compiler-compile-pipeline-py]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/compiler/compile_pipeline.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/compiler/compile_pipeline.py)
+
+```python
+"""串联 MLIR 19.1.7 渐进式降级流水线，逐层保存中间 IR 并生成原生 .so。"""
+from __future__ import annotations
+import argparse
+import shutil
+import subprocess
+from pathlib import Path
+
+
+def run_step(stage: str, cmd: list[str], out_path: Path | None = None) -> None:
+    print(f"[{stage}] $ {' '.join(cmd)}")
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if res.stderr.strip():
+        for line in res.stderr.strip().splitlines():
+            print(f"    {line}")
+    if res.returncode != 0:
+        raise RuntimeError(f"Stage '{stage}' failed (exit {res.returncode})")
+    if out_path is not None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        if not out_path.exists() or res.stdout:
+            out_path.write_text(res.stdout, encoding="utf-8")
+        lines = len(out_path.read_text(encoding="utf-8").splitlines())
+        print(f"    -> {out_path.name} ({lines} lines)")
+
+
+def compile_pipeline(input_mlir: Path, out_dir: Path, name: str, mini_opt: Path | None) -> Path:
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    s1 = out_dir / "01_tosa.mlir"
+    shutil.copy2(input_mlir, s1)
+    print(f"[01_tosa] -> {s1.name} ({len(s1.read_text(encoding='utf-8').splitlines())} lines)")
+
+    s2 = out_dir / "02_tosa_opt.mlir"
+    if mini_opt is not None and mini_opt.exists():
+        run_step(
+            "02_tosa_opt",
+            [str(mini_opt), str(s1), "--mini-model-summary", "--canonicalize"],
+            out_path=s2,
+        )
+    else:
+        run_step("02_tosa_opt", ["mlir-opt-19", str(s1), "--canonicalize"], out_path=s2)
+
+    s3 = out_dir / "03_linalg.mlir"
+    run_step(
+        "03_linalg",
+        [
+            "mlir-opt-19",
+            str(s2),
+            "--pass-pipeline=builtin.module(func.func(tosa-to-linalg-named,tosa-to-linalg,tosa-to-tensor,tosa-to-arith))",
+        ],
+        out_path=s3,
+    )
+
+    s4 = out_dir / "04_bufferized.mlir"
+    run_step(
+        "04_bufferized",
+        [
+            "mlir-opt-19",
+            str(s3),
+            "--empty-tensor-to-alloc-tensor",
+            "--one-shot-bufferize=bufferize-function-boundaries allow-unknown-ops function-boundary-type-conversion=identity-layout-map",
+            "--convert-bufferization-to-memref",
+        ],
+        out_path=s4,
+    )
+
+    s5 = out_dir / "05_scf_loops.mlir"
+    run_step(
+        "05_scf_loops",
+        ["mlir-opt-19", str(s4), "--convert-linalg-to-loops"],
+        out_path=s5,
+    )
+
+    s6 = out_dir / "06_llvm.mlir"
+    run_step(
+        "06_llvm",
+        [
+            "mlir-opt-19",
+            str(s5),
+            "--convert-scf-to-cf",
+            "--expand-strided-metadata",
+            "--lower-affine",
+            "--finalize-memref-to-llvm",
+            "--convert-arith-to-llvm",
+            "--convert-func-to-llvm",
+            "--convert-cf-to-llvm",
+            "--reconcile-unrealized-casts",
+        ],
+        out_path=s6,
+    )
+
+    s7 = out_dir / "07_model.ll"
+    run_step(
+        "07_llvmir",
+        ["mlir-translate-19", "--mlir-to-llvmir", str(s6), "-o", str(s7)],
+    )
+    print(f"    -> {s7.name} ({len(s7.read_text(encoding='utf-8').splitlines())} lines)")
+
+    s8 = out_dir / f"libmodel_{name}.so"
+    run_step(
+        "08_native_so",
+        ["clang++-19", "-O2", "-shared", "-fPIC", str(s7), "-o", str(s8)],
+    )
+    print(f"    -> {s8.name} ({s8.stat().st_size} bytes)")
+    return s8
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input-mlir", type=Path, required=True)
+    parser.add_argument("--out-dir", type=Path, required=True)
+    parser.add_argument("--name", type=str, required=True)
+    parser.add_argument("--mini-opt", type=Path, default=None)
+    args = parser.parse_args()
+
+    compile_pipeline(args.input_mlir, args.out_dir, args.name, args.mini_opt)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `compiler/mini_opt/CMakeLists.txt` [#compiler-mini-opt-cmakelists-txt]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/compiler/mini_opt/CMakeLists.txt`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/compiler/mini_opt/CMakeLists.txt)
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(mini_modelc_opt LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(MLIR REQUIRED CONFIG)
+message(STATUS "Using MLIRConfig.cmake in: ${MLIR_DIR}")
+message(STATUS "LLVM version: ${LLVM_PACKAGE_VERSION}")
+
+list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}")
+list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}")
+include(TableGen)
+include(AddLLVM)
+include(AddMLIR)
+include(HandleLLVMOptions)
+
+include_directories(${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+link_directories(${LLVM_BUILD_LIBRARY_DIR})
+add_definitions(${LLVM_DEFINITIONS})
+
+add_executable(mini_modelc_opt
+  mini_modelc_opt.cpp
+  MiniModelPass.cpp
+)
+
+llvm_update_compile_flags(mini_modelc_opt)
+
+target_link_libraries(mini_modelc_opt PRIVATE
+  MLIRIR
+  MLIRPass
+  MLIRSupport
+  MLIROptLib
+  MLIRFuncDialect
+  MLIRTosaDialect
+  MLIRArithDialect
+  MLIRTensorDialect
+  MLIRLinalgDialect
+  MLIRTransforms
+)
+
+mlir_check_all_link_libraries(mini_modelc_opt)
+```
+
+---
+
+## `compiler/mini_opt/MiniModelPass.cpp` [#compiler-mini-opt-minimodelpass-cpp]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/compiler/mini_opt/MiniModelPass.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/compiler/mini_opt/MiniModelPass.cpp)
+
+```cpp
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/ADT/StringMap.h"
+#include "llvm/Support/raw_ostream.h"
+
+namespace {
+
+/// 极简自定义 MLIR Pass：
+/// 1) 遍历函数体统计各算子出现次数（直接复用 L4 的 walk() 与 L3 的 StringMap）
+/// 2) 把统计结果作为 Attribute 写回 func.func，并打印诊断摘要
+struct MiniModelSummaryPass
+    : public mlir::PassWrapper<MiniModelSummaryPass,
+                               mlir::OperationPass<mlir::func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(MiniModelSummaryPass)
+
+  llvm::StringRef getArgument() const final { return "mini-model-summary"; }
+  llvm::StringRef getDescription() const final {
+    return "Count ops inside func.func and attach mini_modelc metadata attributes";
+  }
+
+  void runOnOperation() override {
+    mlir::func::FuncOp func = getOperation();
+    llvm::StringMap<int64_t> counts;
+    int64_t totalOps = 0;
+    int64_t matmulOps = 0;
+
+    func.walk([&](mlir::Operation *op) {
+      if (op == func.getOperation())
+        return;
+      llvm::StringRef name = op->getName().getStringRef();
+      counts[name]++;
+      totalOps++;
+      if (name == "tosa.matmul")
+        matmulOps++;
+    });
+
+    mlir::OpBuilder builder(func.getContext());
+    func->setAttr("mini_modelc.compiler", builder.getStringAttr("mini-modelc"));
+    func->setAttr("mini_modelc.op_count", builder.getI64IntegerAttr(totalOps));
+    func->setAttr("mini_modelc.matmul_count",
+                  builder.getI64IntegerAttr(matmulOps));
+
+    llvm::errs() << "[mini-modelc-opt] @" << func.getName()
+                 << ": total_ops=" << totalOps << ", matmul=" << matmulOps
+                 << "\n";
+    for (const auto &kv : counts) {
+      llvm::errs() << "  - " << kv.first() << ": " << kv.second << "\n";
+    }
+  }
+};
+
+} // namespace
+
+namespace mini_modelc {
+
+std::unique_ptr<mlir::Pass> createMiniModelSummaryPass() {
+  return std::make_unique<MiniModelSummaryPass>();
+}
+
+void registerMiniModelPasses() {
+  mlir::PassRegistration<MiniModelSummaryPass>();
+}
+
+} // namespace mini_modelc
+```
+
+---
+
+## `compiler/mini_opt/mini_modelc_opt.cpp` [#compiler-mini-opt-mini-modelc-opt-cpp]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/compiler/mini_opt/mini_modelc_opt.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/compiler/mini_opt/mini_modelc_opt.cpp)
+
+```cpp
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/Dialect/Tosa/IR/TosaOps.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/Pass/PassRegistry.h"
+#include "mlir/Tools/mlir-opt/MlirOptMain.h"
+#include "mlir/Transforms/Passes.h"
+
+namespace mini_modelc {
+void registerMiniModelPasses();
+} // namespace mini_modelc
+
+int main(int argc, char **argv) {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::func::FuncDialect, mlir::tosa::TosaDialect,
+                  mlir::arith::ArithDialect, mlir::tensor::TensorDialect,
+                  mlir::linalg::LinalgDialect>();
+
+  mini_modelc::registerMiniModelPasses();
+  mlir::registerCanonicalizerPass();
+
+  return mlir::asMainReturnCode(
+      mlir::MlirOptMain(argc, argv, "Mini Model Compiler Optimizer\n", registry));
+}
+```
+
+---
+
+## `frontend/onnx_to_tosa.py` [#frontend-onnx-to-tosa-py]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/frontend/onnx_to_tosa.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/frontend/onnx_to_tosa.py)
+
+```python
+"""ONNX 前端：解析真实 .onnx 文件（GraphProto），发射 MLIR TOSA Dialect。"""
+from __future__ import annotations
+import argparse
+from pathlib import Path
+from typing import Dict
+import numpy as np
+import onnx
+from onnx import numpy_helper
+
+from tosa_emitter import SSAValue, TosaEmitter
+
+
+def _get_attr(node: onnx.NodeProto, name: str, default):
+    for a in node.attribute:
+        if a.name == name:
+            if a.type == onnx.AttributeProto.INT:
+                return int(a.i)
+            if a.type == onnx.AttributeProto.FLOAT:
+                return float(a.f)
+    return default
+
+
+def _static_shape(value_info: onnx.ValueInfoProto) -> tuple[int, ...]:
+    dims = []
+    for d in value_info.type.tensor_type.shape.dim:
+        if d.dim_value <= 0:
+            raise ValueError(f"Dynamic/unknown dim in {value_info.name}: {d}")
+        dims.append(int(d.dim_value))
+    return tuple(dims)
+
+
+def compile_onnx_to_tosa(onnx_path: Path, func_name: str = "forward") -> str:
+    model = onnx.load(str(onnx_path))
+    onnx.checker.check_model(model)
+    graph = model.graph
+
+    inits: Dict[str, np.ndarray] = {
+        init.name: numpy_helper.to_array(init).astype(np.float32)
+        for init in graph.initializer
+    }
+
+    em = TosaEmitter(func_name=func_name)
+    env: Dict[str, SSAValue] = {}
+
+    for inp in graph.input:
+        if inp.name in inits:
+            continue
+        env[inp.name] = em.add_input(_static_shape(inp))
+
+    def get_val(name: str) -> SSAValue:
+        if name in env:
+            return env[name]
+        if name in inits:
+            v = em.const(inits[name])
+            env[name] = v
+            return v
+        raise KeyError(f"Tensor '{name}' not found in graph env or initializers")
+
+    for node in graph.node:
+        op = node.op_type
+        if op == "Gemm":
+            trans_a = _get_attr(node, "transA", 0)
+            trans_b = _get_attr(node, "transB", 0)
+            alpha = _get_attr(node, "alpha", 1.0)
+            beta = _get_attr(node, "beta", 1.0)
+            if alpha != 1.0 or beta != 1.0 or trans_a != 0:
+                raise NotImplementedError(f"Gemm only supports alpha=1, beta=1, transA=0 (got {alpha}, {beta}, {trans_a})")
+
+            a = get_val(node.input[0])
+            b_name = node.input[1]
+            if trans_b:
+                if b_name not in inits:
+                    raise NotImplementedError("Dynamic transB is not supported in this mini frontend")
+                b = em.const(inits[b_name].T.copy())
+            else:
+                b = get_val(b_name)
+            y = em.matmul_2d(a, b)
+            if len(node.input) >= 3 and node.input[2]:
+                c = get_val(node.input[2])
+                y = em.add(y, c)
+            env[node.output[0]] = y
+
+        elif op == "MatMul":
+            y = em.matmul_2d(get_val(node.input[0]), get_val(node.input[1]))
+            env[node.output[0]] = y
+
+        elif op == "Add":
+            y = em.add(get_val(node.input[0]), get_val(node.input[1]))
+            env[node.output[0]] = y
+
+        elif op == "Relu":
+            y = em.relu(get_val(node.input[0]))
+            env[node.output[0]] = y
+
+        else:
+            raise NotImplementedError(f"Unsupported ONNX op: {op}")
+
+    outputs = [env[o.name] for o in graph.output]
+    return em.build_module(outputs, comment=f"Generated from ONNX: {onnx_path.name}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--onnx", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+
+    mlir = compile_onnx_to_tosa(args.onnx)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(mlir, encoding="utf-8")
+    print(f"[onnx_to_tosa] wrote {args.out} ({len(mlir.splitlines())} lines)")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `frontend/pytorch_to_tosa.py` [#frontend-pytorch-to-tosa-py]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/frontend/pytorch_to_tosa.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/frontend/pytorch_to_tosa.py)
+
+```python
+"""PyTorch 前端：通过 torch.fx 捕获计算图，复用 TosaEmitter 发射 MLIR TOSA Dialect。"""
+from __future__ import annotations
+import argparse
+import operator
+import sys
+from pathlib import Path
+from typing import Dict
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch.fx import symbolic_trace
+
+# 允许导入同目录 tosa_emitter 以及 models/export_models.py 中的 MiniMLP
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "models"))
+
+from export_models import MiniMLP
+from tosa_emitter import SSAValue, TosaEmitter
+
+
+def compile_pytorch_to_tosa(
+    model: nn.Module,
+    example_input: torch.Tensor,
+    func_name: str = "forward",
+) -> str:
+    model = model.eval()
+    gm = symbolic_trace(model)
+    em = TosaEmitter(func_name=func_name)
+    env: Dict[str, SSAValue] = {}
+    outputs = []
+
+    for node in gm.graph.nodes:
+        if node.op == "placeholder":
+            env[node.name] = em.add_input(tuple(int(d) for d in example_input.shape))
+
+        elif node.op == "call_module":
+            mod = gm.get_submodule(node.target)
+            x = env[node.args[0].name]
+            if isinstance(mod, nn.Linear):
+                w = mod.weight.detach().numpy().astype(np.float32)
+                b = mod.bias.detach().numpy().astype(np.float32) if mod.bias is not None else None
+                env[node.name] = em.linear(x, w, b)
+            elif isinstance(mod, nn.ReLU):
+                env[node.name] = em.relu(x)
+            else:
+                raise NotImplementedError(f"Unsupported nn.Module: {type(mod).__name__}")
+
+        elif node.op == "call_function":
+            fn = node.target
+            if fn in (torch.add, operator.add):
+                env[node.name] = em.add(env[node.args[0].name], env[node.args[1].name])
+            elif fn in (torch.matmul, operator.matmul):
+                env[node.name] = em.matmul_2d(env[node.args[0].name], env[node.args[1].name])
+            elif fn in (F.relu, torch.relu):
+                env[node.name] = em.relu(env[node.args[0].name])
+            else:
+                raise NotImplementedError(f"Unsupported FX function: {fn}")
+
+        elif node.op == "output":
+            ret = node.args[0]
+            if isinstance(ret, (tuple, list)):
+                outputs = [env[r.name] for r in ret]
+            else:
+                outputs = [env[ret.name]]
+
+        else:
+            raise NotImplementedError(f"Unsupported FX node op: {node.op}")
+
+    return em.build_module(outputs, comment=f"Generated from PyTorch FX: {model.__class__.__name__}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+
+    model = MiniMLP()
+    model.load_state_dict(torch.load(args.state, map_location="cpu", weights_only=True))
+    x = torch.from_numpy(np.load(args.input).astype(np.float32))
+
+    mlir = compile_pytorch_to_tosa(model, x)
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(mlir, encoding="utf-8")
+    print(f"[pytorch_to_tosa] wrote {args.out} ({len(mlir.splitlines())} lines)")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `frontend/tosa_emitter.py` [#frontend-tosa-emitter-py]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/frontend/tosa_emitter.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/frontend/tosa_emitter.py)
+
+```python
+"""极简 MLIR TOSA Dialect 文本 IR 发射器（ONNX 与 PyTorch 前端共用）。"""
+from __future__ import annotations
+from dataclasses import dataclass
+from typing import Iterable, List, Sequence, Tuple
+import numpy as np
+
+
+def fmt_tensor_type(shape: Sequence[int], elem: str = "f32") -> str:
+    dims = "x".join(str(int(d)) for d in shape)
+    return f"tensor<{dims}x{elem}>"
+
+
+def _fmt_float(val: float) -> str:
+    # MLIR requires floating-point literals to contain '.' or 'e'
+    s = f"{float(val):.7e}"
+    return s
+
+
+def _fmt_nested_list(arr: np.ndarray) -> str:
+    if arr.ndim == 0:
+        return _fmt_float(float(arr))
+    if arr.ndim == 1:
+        return "[" + ", ".join(_fmt_float(float(v)) for v in arr) + "]"
+    return "[" + ", ".join(_fmt_nested_list(sub) for sub in arr) + "]"
+
+
+@dataclass
+class SSAValue:
+    name: str
+    shape: Tuple[int, ...]
+    elem: str = "f32"
+
+    @property
+    def mlir_type(self) -> str:
+        return fmt_tensor_type(self.shape, self.elem)
+
+
+class TosaEmitter:
+    """将高层算子逐条发射为合法的 MLIR 19 TOSA IR。"""
+
+    def __init__(self, func_name: str = "forward") -> None:
+        self.func_name = func_name
+        self._next_id = 0
+        self._arg_types: List[str] = []
+        self._lines: List[str] = []
+
+    def _fresh(self) -> str:
+        name = f"%{self._next_id}"
+        self._next_id += 1
+        return name
+
+    def add_input(self, shape: Sequence[int], elem: str = "f32") -> SSAValue:
+        idx = len(self._arg_types)
+        shape_t = tuple(int(d) for d in shape)
+        self._arg_types.append(f"%arg{idx}: {fmt_tensor_type(shape_t, elem)}")
+        return SSAValue(name=f"%arg{idx}", shape=shape_t, elem=elem)
+
+    def const(self, arr: np.ndarray) -> SSAValue:
+        arr = np.asarray(arr, dtype=np.float32)
+        val = SSAValue(name=self._fresh(), shape=tuple(int(d) for d in arr.shape))
+        dense_str = _fmt_nested_list(arr)
+        self._lines.append(
+            f'    {val.name} = "tosa.const"() <{{value = dense<{dense_str}> : {val.mlir_type}}}> : () -> {val.mlir_type}'
+        )
+        return val
+
+    def reshape(self, x: SSAValue, new_shape: Sequence[int]) -> SSAValue:
+        target = tuple(int(d) for d in new_shape)
+        if x.shape == target:
+            return x
+        assert int(np.prod(x.shape)) == int(np.prod(target)), (
+            f"reshape element count mismatch: {x.shape} -> {target}"
+        )
+        out = SSAValue(name=self._fresh(), shape=target, elem=x.elem)
+        dims = ", ".join(str(d) for d in target)
+        self._lines.append(
+            f'    {out.name} = tosa.reshape {x.name} {{new_shape = array<i64: {dims}>}} : ({x.mlir_type}) -> {out.mlir_type}'
+        )
+        return out
+
+    def matmul_2d(self, a: SSAValue, b: SSAValue) -> SSAValue:
+        """2D 矩阵乘：通过 reshape 升到 3D 调用 tosa.matmul，再 reshape 回 2D。"""
+        assert len(a.shape) == 2 and len(b.shape) == 2, f"Expected 2D tensors, got {a.shape}, {b.shape}"
+        m, k1 = a.shape
+        k2, n = b.shape
+        assert k1 == k2, f"matmul K mismatch: {a.shape} x {b.shape}"
+
+        a3 = self.reshape(a, (1, m, k1))
+        b3 = self.reshape(b, (1, k2, n))
+        c3 = SSAValue(name=self._fresh(), shape=(1, m, n), elem=a.elem)
+        self._lines.append(
+            f"    {c3.name} = tosa.matmul {a3.name}, {b3.name} : ({a3.mlir_type}, {b3.mlir_type}) -> {c3.mlir_type}"
+        )
+        return self.reshape(c3, (m, n))
+
+    def add(self, a: SSAValue, b: SSAValue) -> SSAValue:
+        # Handle common bias case: (M, N) + (N,) -> reshape bias to (1, N)
+        if len(a.shape) == 2 and len(b.shape) == 1 and a.shape[1] == b.shape[0]:
+            b = self.reshape(b, (1, b.shape[0]))
+        elif len(b.shape) == 2 and len(a.shape) == 1 and b.shape[1] == a.shape[0]:
+            a = self.reshape(a, (1, a.shape[0]))
+        out_shape = tuple(int(d) for d in np.broadcast_shapes(a.shape, b.shape))
+        out = SSAValue(name=self._fresh(), shape=out_shape, elem=a.elem)
+        self._lines.append(
+            f"    {out.name} = tosa.add {a.name}, {b.name} : ({a.mlir_type}, {b.mlir_type}) -> {out.mlir_type}"
+        )
+        return out
+
+    def relu(self, x: SSAValue) -> SSAValue:
+        out = SSAValue(name=self._fresh(), shape=x.shape, elem=x.elem)
+        self._lines.append(
+            f"    {out.name} = tosa.clamp {x.name} "
+            f"{{max_fp = 3.40282347e+38 : f32, max_int = 2147483647 : i64, "
+            f"min_fp = 0.0 : f32, min_int = 0 : i64}} : ({x.mlir_type}) -> {out.mlir_type}"
+        )
+        return out
+
+    def linear(self, x: SSAValue, weight: np.ndarray, bias: np.ndarray | None = None) -> SSAValue:
+        """PyTorch nn.Linear 语义: y = x @ weight.T + bias"""
+        w_t = self.const(np.asarray(weight, dtype=np.float32).T.copy())
+        y = self.matmul_2d(x, w_t)
+        if bias is not None:
+            b = self.const(np.asarray(bias, dtype=np.float32).reshape(1, -1))
+            y = self.add(y, b)
+        return y
+
+    def build_module(self, outputs: Iterable[SSAValue], comment: str = "") -> str:
+        outs = list(outputs)
+        out_types = ", ".join(o.mlir_type for o in outs)
+        out_names = ", ".join(o.name for o in outs)
+        args = ", ".join(self._arg_types)
+        header = f"// {comment}\n" if comment else ""
+        lines = [
+            f"{header}module {{",
+            f"  func.func @{self.func_name}({args}) -> {out_types} attributes {{llvm.emit_c_interface}} {{",
+            *self._lines,
+            f"    return {out_names} : {out_types}",
+            "  }",
+            "}",
+            "",
+        ]
+        return "\n".join(lines)
+```
+
+---
+
+## `models/export_models.py` [#models-export-models-py]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/models/export_models.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/models/export_models.py)
+
+```python
+"""导出一个真实的 2 层 MLP 模型（PyTorch state_dict + ONNX opset 17 + 黄金参考输出）。"""
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+import onnx
+import onnxruntime as ort
+
+
+class MiniMLP(nn.Module):
+    """Linear(4->8) -> ReLU -> Linear(8->3)"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(4, 8, bias=True)
+        self.relu = nn.ReLU()
+        self.fc2 = nn.Linear(8, 3, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.fc1(x)
+        x = self.relu(x)
+        x = self.fc2(x)
+        return x
+
+
+def main() -> None:
+    root = Path(__file__).resolve().parent.parent
+    art = root / "artifacts"
+    art.mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(42)
+    model = MiniMLP().eval()
+
+    x_np = np.array([[0.5, -1.2, 0.8, 1.5]], dtype=np.float32)
+    x_pt = torch.from_numpy(x_np)
+
+    with torch.no_grad():
+        y_pt = model(x_pt).numpy().astype(np.float32)
+
+    state_path = art / "mini_mlp_state.pt"
+    onnx_path = art / "mini_mlp.onnx"
+    torch.save(model.state_dict(), state_path)
+
+    torch.onnx.export(
+        model,
+        x_pt,
+        str(onnx_path),
+        input_names=["x"],
+        output_names=["y"],
+        opset_version=17,
+        dynamo=False,
+    )
+
+    onnx_model = onnx.load(str(onnx_path))
+    onnx.checker.check_model(onnx_model)
+
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    y_ort = sess.run(["y"], {"x": x_np})[0].astype(np.float32)
+
+    np.save(art / "input.npy", x_np)
+    np.save(art / "golden_pytorch.npy", y_pt)
+    np.save(art / "golden_ort.npy", y_ort)
+
+    print("=== Exported MiniMLP ===")
+    print(f"state_dict : {state_path}")
+    print(f"onnx model : {onnx_path} (opset {onnx_model.opset_import[0].version})")
+    print("ONNX nodes :", [f"{n.op_type}({list(n.input)} -> {list(n.output)})" for n in onnx_model.graph.node])
+    print("ONNX inits :", [(i.name, list(i.dims)) for i in onnx_model.graph.initializer])
+    print(f"input      : {x_np.tolist()}")
+    print(f"PyTorch y  : {y_pt.tolist()}")
+    print(f"ORT     y  : {y_ort.tolist()}")
+    print(f"|PT - ORT| : {float(np.max(np.abs(y_pt - y_ort))):.3e}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `requirements.txt` [#requirements-txt]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/requirements.txt`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/requirements.txt)
+
+```text
+numpy
+onnx
+onnxruntime
+torch
+```
+
+---
+
+## `runtime/run_and_verify.py` [#runtime-run-and-verify-py]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/runtime/run_and_verify.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/runtime/run_and_verify.py)
+
+```python
+"""通过 ctypes 构造 MLIR MemRef 2D 描述符调用编译出的原生 .so，并与 PyTorch / ORT 对拍。"""
+from __future__ import annotations
+import argparse
+import ctypes
+from pathlib import Path
+import numpy as np
+
+
+class MemRef2DF32(ctypes.Structure):
+    """对应 MLIR llvm.emit_c_interface 约定：
+    struct StridedMemRefType<float, 2> {
+      float *allocated;
+      float *aligned;
+      int64_t offset;
+      int64_t sizes[2];
+      int64_t strides[2];
+    };
+    """
+
+    _fields_ = [
+        ("allocated", ctypes.POINTER(ctypes.c_float)),
+        ("aligned", ctypes.POINTER(ctypes.c_float)),
+        ("offset", ctypes.c_int64),
+        ("sizes", ctypes.c_int64 * 2),
+        ("strides", ctypes.c_int64 * 2),
+    ]
+
+
+def to_memref_2d(arr: np.ndarray) -> MemRef2DF32:
+    assert arr.dtype == np.float32 and arr.ndim == 2 and arr.flags["C_CONTIGUOUS"]
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    rows, cols = arr.shape
+    return MemRef2DF32(
+        allocated=ptr,
+        aligned=ptr,
+        offset=0,
+        sizes=(ctypes.c_int64 * 2)(rows, cols),
+        strides=(ctypes.c_int64 * 2)(cols, 1),
+    )
+
+
+def call_compiled(so_path: Path, x: np.ndarray, libc_free) -> np.ndarray:
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib._mlir_ciface_forward
+    fn.argtypes = [ctypes.POINTER(MemRef2DF32), ctypes.POINTER(MemRef2DF32)]
+    fn.restype = None
+
+    out_desc = MemRef2DF32()
+    in_desc = to_memref_2d(x)
+    fn(ctypes.byref(out_desc), ctypes.byref(in_desc))
+
+    rows, cols = int(out_desc.sizes[0]), int(out_desc.sizes[1])
+    out = np.empty((rows, cols), dtype=np.float32)
+    for r in range(rows):
+        for c in range(cols):
+            idx = out_desc.offset + r * out_desc.strides[0] + c * out_desc.strides[1]
+            out[r, c] = out_desc.aligned[idx]
+
+    # 释放由 MLIR alloc 生成的堆缓冲区
+    if out_desc.allocated:
+        libc_free(ctypes.cast(out_desc.allocated, ctypes.c_void_p))
+    return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--so", type=Path, required=True)
+    parser.add_argument("--label", type=str, required=True)
+    parser.add_argument("--input", type=Path, required=True)
+    parser.add_argument("--golden-pt", type=Path, required=True)
+    parser.add_argument("--golden-ort", type=Path, required=True)
+    args = parser.parse_args()
+
+    libc = ctypes.CDLL("libc.so.6")
+    libc.free.argtypes = [ctypes.c_void_p]
+    libc.free.restype = None
+
+    x = np.ascontiguousarray(np.load(args.input).astype(np.float32))
+    y_pt = np.load(args.golden_pt).astype(np.float32)
+    y_ort = np.load(args.golden_ort).astype(np.float32)
+
+    y_mlir = call_compiled(args.so, x, libc.free)
+    err_pt = float(np.max(np.abs(y_mlir - y_pt)))
+    err_ort = float(np.max(np.abs(y_mlir - y_ort)))
+
+    status = "PASS" if (err_pt < 1e-5 and err_ort < 1e-5) else "FAIL"
+    print(f"=== Verify [{args.label}] ({args.so.name}) ===")
+    print(f"  input   : {x.tolist()}")
+    print(f"  MLIR    : {y_mlir.tolist()}")
+    print(f"  PyTorch : {y_pt.tolist()}  (max_abs_err = {err_pt:.3e})")
+    print(f"  ORT     : {y_ort.tolist()}  (max_abs_err = {err_ort:.3e})")
+    print(f"  Result  : {status}")
+    if status != "PASS":
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `runtime/runner.cpp` [#runtime-runner-cpp]
+
+GitHub 原文件：[`labs/01-mini-model-compiler/runtime/runner.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/01-mini-model-compiler/runtime/runner.cpp)
+
+```cpp
+#include <cstdint>
+#include <cstdlib>
+#include <iostream>
+#include <iomanip>
+
+/// 与 MLIR llvm.emit_c_interface 生成的 2D float MemRef 描述符完全一致
+struct MemRef2DF32 {
+  float *allocated;
+  float *aligned;
+  int64_t offset;
+  int64_t sizes[2];
+  int64_t strides[2];
+};
+
+extern "C" void _mlir_ciface_forward(MemRef2DF32 *out, MemRef2DF32 *in);
+
+int main() {
+  float input[4] = {0.5f, -1.2f, 0.8f, 1.5f};
+  MemRef2DF32 in_desc{input, input, 0, {1, 4}, {4, 1}};
+  MemRef2DF32 out_desc{};
+
+  _mlir_ciface_forward(&out_desc, &in_desc);
+
+  std::cout << "[C++ runner] output shape = (" << out_desc.sizes[0] << ", "
+            << out_desc.sizes[1] << "), values = [";
+  std::cout << std::fixed << std::setprecision(6);
+  for (int64_t c = 0; c < out_desc.sizes[1]; ++c) {
+    if (c > 0)
+      std::cout << ", ";
+    std::cout << out_desc.aligned[out_desc.offset + c * out_desc.strides[1]];
+  }
+  std::cout << "]\n";
+
+  if (out_desc.allocated)
+    std::free(out_desc.allocated);
+  return 0;
+}
+```

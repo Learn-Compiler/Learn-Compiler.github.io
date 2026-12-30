@@ -8,6 +8,7 @@
     "02-online-softmax-math",
     "03-mlir-naive-vs-flash",
     "04-lowering-libm-and-verify",
-    "05-benchmark-and-pypto-mapping"
+    "05-benchmark-and-pypto-mapping",
+    "examples"
   ]
 }

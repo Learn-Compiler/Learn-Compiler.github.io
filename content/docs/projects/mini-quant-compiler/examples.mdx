@@ -1,0 +1,473 @@
+---
+title: "完整源码实验室（4 份文件）"
+description: "mini-quant-compiler 全套可运行源码在线浏览与一键复制，均来自 labs/05-mini-quant-compiler/ 实测版本。"
+---
+
+> 以下全部 **4 份**源码均由 `labs/05-mini-quant-compiler/` 实测目录原文同步生成，可直接在线复制或对照章节阅读。
+> GitHub 目录：[Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/05-mini-quant-compiler](https://github.com/Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/05-mini-quant-compiler)
+
+## 文件索引
+
+| 文件路径 | 语言 | 行数 |
+| --- | --- | --- |
+| [`Makefile`](#makefile) | `makefile` | 40 |
+| [`compiler/emit_mlir.py`](#compiler-emit-mlir-py) | `python` | 155 |
+| [`models/export_and_calibrate.py`](#models-export-and-calibrate-py) | `python` | 90 |
+| [`runtime/verify_quant.py`](#runtime-verify-quant-py) | `python` | 127 |
+
+---
+
+## 一键运行命令
+
+```bash
+cd labs/05-mini-quant-compiler
+make run
+```
+
+---
+
+## `Makefile` [#makefile]
+
+GitHub 原文件：[`labs/05-mini-quant-compiler/Makefile`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/05-mini-quant-compiler/Makefile)
+
+```makefile
+# Learn-Compiler Lab 05: mini-quant-compiler (PTQ Symmetric INT8 MLP in MLIR 19)
+ART := artifacts
+PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
+
+TO_LLVM := \
+  --convert-scf-to-cf \
+  --expand-strided-metadata \
+  --lower-affine \
+  --finalize-memref-to-llvm \
+  --convert-arith-to-llvm \
+  --convert-func-to-llvm \
+  --convert-cf-to-llvm \
+  --reconcile-unrealized-casts
+
+.PHONY: all calibrate emit compile verify run clean
+
+all: run
+
+calibrate:
+	$(PY) models/export_and_calibrate.py
+
+emit:
+	python3 -B compiler/emit_mlir.py
+
+compile:
+	mlir-opt-19 $(ART)/01_fp32_mlp.mlir $(TO_LLVM) > $(ART)/fp32_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/fp32_llvm.mlir -o $(ART)/fp32.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/fp32.ll -o $(ART)/lib_fp32.so
+
+	mlir-opt-19 $(ART)/02_int8_mlp.mlir $(TO_LLVM) > $(ART)/int8_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/int8_llvm.mlir -o $(ART)/int8.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/int8.ll -o $(ART)/lib_int8.so
+
+verify:
+	$(PY) runtime/verify_quant.py
+
+run: calibrate emit compile verify
+
+clean:
+	rm -rf $(ART)
+```
+
+---
+
+## `compiler/emit_mlir.py` [#compiler-emit-mlir-py]
+
+GitHub 原文件：[`labs/05-mini-quant-compiler/compiler/emit_mlir.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/05-mini-quant-compiler/compiler/emit_mlir.py)
+
+```python
+"""生成两份真实 MLIR 19 文件：FP32 MLP vs INT8 QDQ MLP (i8 x i8 -> i32 accum -> rescale)。"""
+from __future__ import annotations
+import json
+from pathlib import Path
+
+B, IN, H, OUT = 16, 128, 256, 64
+
+
+def emit_fp32() -> str:
+    return f"""module {{
+  func.func @mlp_fp32(
+      %X: memref<{B}x{IN}xf32>,
+      %W1: memref<{IN}x{H}xf32>,
+      %b1: memref<{H}xf32>,
+      %W2: memref<{H}x{OUT}xf32>,
+      %b2: memref<{OUT}xf32>,
+      %Y: memref<{B}x{OUT}xf32>) attributes {{llvm.emit_c_interface}} {{
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cB = arith.constant {B} : index
+    %cIN = arith.constant {IN} : index
+    %cH = arith.constant {H} : index
+    %cOUT = arith.constant {OUT} : index
+    %zero = arith.constant 0.0 : f32
+
+    %mid = memref.alloca() : memref<{B}x{H}xf32>
+
+    // Layer 1: ReLU(X @ W1 + b1)
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cH step %c1 {{
+        %acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %zero) -> (f32) {{
+          %xv = memref.load %X[%i, %k] : memref<{B}x{IN}xf32>
+          %wv = memref.load %W1[%k, %j] : memref<{IN}x{H}xf32>
+          %p = arith.mulf %xv, %wv : f32
+          %ns = arith.addf %s, %p : f32
+          scf.yield %ns : f32
+        }}
+        %bv = memref.load %b1[%j] : memref<{H}xf32>
+        %sum = arith.addf %acc, %bv : f32
+        %r = arith.maximumf %sum, %zero : f32
+        memref.store %r, %mid[%i, %j] : memref<{B}x{H}xf32>
+      }}
+    }}
+
+    // Layer 2: mid @ W2 + b2
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cOUT step %c1 {{
+        %acc = scf.for %k = %c0 to %cH step %c1 iter_args(%s = %zero) -> (f32) {{
+          %mv = memref.load %mid[%i, %k] : memref<{B}x{H}xf32>
+          %wv = memref.load %W2[%k, %j] : memref<{H}x{OUT}xf32>
+          %p = arith.mulf %mv, %wv : f32
+          %ns = arith.addf %s, %p : f32
+          scf.yield %ns : f32
+        }}
+        %bv = memref.load %b2[%j] : memref<{OUT}xf32>
+        %sum = arith.addf %acc, %bv : f32
+        memref.store %sum, %Y[%i, %j] : memref<{B}x{OUT}xf32>
+      }}
+    }}
+    return
+  }}
+}}
+"""
+
+
+def emit_int8(scales: dict) -> str:
+    m1 = scales["m1"]
+    m2 = scales["m2"]
+    inv_sa = scales["inv_s_act1"]
+    return f"""module {{
+  func.func @mlp_int8(
+      %Xq: memref<{B}x{IN}xi8>,
+      %W1q: memref<{IN}x{H}xi8>,
+      %b1: memref<{H}xf32>,
+      %W2q: memref<{H}x{OUT}xi8>,
+      %b2: memref<{OUT}xf32>,
+      %Y: memref<{B}x{OUT}xf32>) attributes {{llvm.emit_c_interface}} {{
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cB = arith.constant {B} : index
+    %cIN = arith.constant {IN} : index
+    %cH = arith.constant {H} : index
+    %cOUT = arith.constant {OUT} : index
+    %izero = arith.constant 0 : i32
+    %fzero = arith.constant 0.0 : f32
+    %c127 = arith.constant 127.0 : f32
+    %m1 = arith.constant {m1:.10e} : f32
+    %m2 = arith.constant {m2:.10e} : f32
+    %inv_sa = arith.constant {inv_sa:.10e} : f32
+
+    // 中间激活也用 INT8 驻留！(16x256 i8 = 4 KiB，比 FP32 省 4x!)
+    %mid_q = memref.alloca() : memref<{B}x{H}xi8>
+
+    // Layer 1: i8 x i8 -> i32 累加 -> 反量化(m1) + b1 -> ReLU -> 重定量(i8)
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cH step %c1 {{
+        %acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %izero) -> (i32) {{
+          %xq8 = memref.load %Xq[%i, %k] : memref<{B}x{IN}xi8>
+          %wq8 = memref.load %W1q[%k, %j] : memref<{IN}x{H}xi8>
+          %x32 = arith.extsi %xq8 : i8 to i32
+          %w32 = arith.extsi %wq8 : i8 to i32
+          %p32 = arith.muli %x32, %w32 : i32
+          %ns = arith.addi %s, %p32 : i32
+          scf.yield %ns : i32
+        }}
+        %acc_f = arith.sitofp %acc : i32 to f32
+        %deq = arith.mulf %acc_f, %m1 : f32
+        %bv = memref.load %b1[%j] : memref<{H}xf32>
+        %sum = arith.addf %deq, %bv : f32
+        %relued = arith.maximumf %sum, %fzero : f32
+        %scaled = arith.mulf %relued, %inv_sa : f32
+        %clamped = arith.minimumf %scaled, %c127 : f32
+        %q32 = arith.fptosi %clamped : f32 to i32
+        %q8 = arith.trunci %q32 : i32 to i8
+        memref.store %q8, %mid_q[%i, %j] : memref<{B}x{H}xi8>
+      }}
+    }}
+
+    // Layer 2: i8 x i8 -> i32 累加 -> 反量化(m2) + b2 -> FP32 输出
+    scf.for %i = %c0 to %cB step %c1 {{
+      scf.for %j = %c0 to %cOUT step %c1 {{
+        %acc = scf.for %k = %c0 to %cH step %c1 iter_args(%s = %izero) -> (i32) {{
+          %mq8 = memref.load %mid_q[%i, %k] : memref<{B}x{H}xi8>
+          %wq8 = memref.load %W2q[%k, %j] : memref<{H}x{OUT}xi8>
+          %m32 = arith.extsi %mq8 : i8 to i32
+          %w32 = arith.extsi %wq8 : i8 to i32
+          %p32 = arith.muli %m32, %w32 : i32
+          %ns = arith.addi %s, %p32 : i32
+          scf.yield %ns : i32
+        }}
+        %acc_f = arith.sitofp %acc : i32 to f32
+        %deq = arith.mulf %acc_f, %m2 : f32
+        %bv = memref.load %b2[%j] : memref<{OUT}xf32>
+        %out = arith.addf %deq, %bv : f32
+        memref.store %out, %Y[%i, %j] : memref<{B}x{OUT}xf32>
+      }}
+    }}
+    return
+  }}
+}}
+"""
+
+
+def main() -> None:
+    art = Path(__file__).resolve().parent.parent / "artifacts"
+    scales = json.loads((art / "scales.json").read_text(encoding="utf-8"))
+    p_fp = art / "01_fp32_mlp.mlir"
+    p_i8 = art / "02_int8_mlp.mlir"
+    p_fp.write_text(emit_fp32(), encoding="utf-8")
+    p_i8.write_text(emit_int8(scales), encoding="utf-8")
+    print(f"[emit_mlir] wrote {p_fp.name}, {p_i8.name}")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `models/export_and_calibrate.py` [#models-export-and-calibrate-py]
+
+GitHub 原文件：[`labs/05-mini-quant-compiler/models/export_and_calibrate.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/05-mini-quant-compiler/models/export_and_calibrate.py)
+
+```python
+"""导出 QuantMLP (128->256->64)，完成对称 per-tensor INT8 PTQ 校准，保存参数与黄金输出。"""
+from __future__ import annotations
+import json
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn as nn
+
+
+class QuantMLP(nn.Module):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(128, 256, bias=True)
+        self.relu = nn.ReLU()
+        self.fc2 = nn.Linear(256, 64, bias=True)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.fc2(self.relu(self.fc1(x)))
+
+
+def sym_scale(arr: np.ndarray) -> float:
+    mx = float(np.max(np.abs(arr)))
+    return mx / 127.0 if mx > 0 else 1.0
+
+
+def quantize_i8(arr: np.ndarray, scale: float) -> np.ndarray:
+    return np.clip(np.rint(arr / scale), -127, 127).astype(np.int8)
+
+
+def main() -> None:
+    art = Path(__file__).resolve().parent.parent / "artifacts"
+    art.mkdir(parents=True, exist_ok=True)
+
+    torch.manual_seed(42)
+    model = QuantMLP().eval()
+
+    rng = np.random.default_rng(42)
+    x_cal = rng.standard_normal((64, 128), dtype=np.float32)
+    x_test = np.ascontiguousarray(rng.standard_normal((16, 128), dtype=np.float32))
+
+    with torch.no_grad():
+        h_cal = model.relu(model.fc1(torch.from_numpy(x_cal))).numpy()
+        y_golden = model(torch.from_numpy(x_test)).numpy().astype(np.float32)
+
+    w1 = model.fc1.weight.detach().numpy().T.astype(np.float32).copy()  # (128, 256)
+    b1 = model.fc1.bias.detach().numpy().astype(np.float32).copy()      # (256,)
+    w2 = model.fc2.weight.detach().numpy().T.astype(np.float32).copy()  # (256, 64)
+    b2 = model.fc2.bias.detach().numpy().astype(np.float32).copy()      # (64,)
+
+    s_x = sym_scale(x_cal)
+    s_w1 = sym_scale(w1)
+    s_act1 = sym_scale(h_cal)
+    s_w2 = sym_scale(w2)
+
+    w1_q = np.ascontiguousarray(quantize_i8(w1, s_w1))
+    w2_q = np.ascontiguousarray(quantize_i8(w2, s_w2))
+    x_q = np.ascontiguousarray(quantize_i8(x_test, s_x))
+
+    np.save(art / "x_test.npy", x_test)
+    np.save(art / "x_q.npy", x_q)
+    np.save(art / "w1_fp32.npy", np.ascontiguousarray(w1))
+    np.save(art / "w2_fp32.npy", np.ascontiguousarray(w2))
+    np.save(art / "w1_q.npy", w1_q)
+    np.save(art / "w2_q.npy", w2_q)
+    np.save(art / "b1.npy", np.ascontiguousarray(b1))
+    np.save(art / "b2.npy", np.ascontiguousarray(b2))
+    np.save(art / "golden_fp32.npy", y_golden)
+
+    scales = {
+        "s_x": s_x,
+        "s_w1": s_w1,
+        "s_act1": s_act1,
+        "s_w2": s_w2,
+        "m1": s_x * s_w1,
+        "m2": s_act1 * s_w2,
+        "inv_s_act1": 1.0 / s_act1,
+    }
+    (art / "scales.json").write_text(json.dumps(scales, indent=2), encoding="utf-8")
+
+    fp32_w_bytes = w1.nbytes + w2.nbytes
+    int8_w_bytes = w1_q.nbytes + w2_q.nbytes
+    print("=== PTQ Calibration Summary (QuantMLP 128->256->64) ===")
+    print(f"  s_x={s_x:.6f}, s_w1={s_w1:.6f}, s_act1={s_act1:.6f}, s_w2={s_w2:.6f}")
+    print(f"  FP32 weights : {fp32_w_bytes/1024:.2f} KiB ({fp32_w_bytes} B)")
+    print(f"  INT8 weights : {int8_w_bytes/1024:.2f} KiB ({int8_w_bytes} B)")
+    print(f"  Compression  : {fp32_w_bytes/int8_w_bytes:.2f}x")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `runtime/verify_quant.py` [#runtime-verify-quant-py]
+
+GitHub 原文件：[`labs/05-mini-quant-compiler/runtime/verify_quant.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/05-mini-quant-compiler/runtime/verify_quant.py)
+
+```python
+"""对比 lib_fp32.so 与 lib_int8.so 的权重体积、余弦相似度、最大误差与真实 CPU 延迟。"""
+from __future__ import annotations
+import ctypes
+import time
+from pathlib import Path
+import numpy as np
+
+
+def make_memref_2d(ctype):
+    class MR2D(ctypes.Structure):
+        _fields_ = [
+            ("allocated", ctypes.POINTER(ctype)),
+            ("aligned", ctypes.POINTER(ctype)),
+            ("offset", ctypes.c_int64),
+            ("sizes", ctypes.c_int64 * 2),
+            ("strides", ctypes.c_int64 * 2),
+        ]
+    return MR2D
+
+
+def make_memref_1d(ctype):
+    class MR1D(ctypes.Structure):
+        _fields_ = [
+            ("allocated", ctypes.POINTER(ctype)),
+            ("aligned", ctypes.POINTER(ctype)),
+            ("offset", ctypes.c_int64),
+            ("sizes", ctypes.c_int64 * 1),
+            ("strides", ctypes.c_int64 * 1),
+        ]
+    return MR1D
+
+
+MR2DF32 = make_memref_2d(ctypes.c_float)
+MR2DI8 = make_memref_2d(ctypes.c_int8)
+MR1DF32 = make_memref_1d(ctypes.c_float)
+
+
+def to_2d(arr: np.ndarray, cls, ctype):
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctype))
+    return cls(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
+
+
+def to_1d(arr: np.ndarray):
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    return MR1DF32(ptr, ptr, 0, (ctypes.c_int64 * 1)(arr.shape[0]), (ctypes.c_int64 * 1)(1))
+
+
+def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
+    af, bf = a.ravel().astype(np.float64), b.ravel().astype(np.float64)
+    return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
+
+
+def bench(fn, args, warmup=5, iters=30) -> float:
+    refs = [ctypes.byref(a) for a in args]
+    for _ in range(warmup):
+        fn(*refs)
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn(*refs)
+    t1 = time.perf_counter()
+    return (t1 - t0) * 1000.0 / iters
+
+
+def main() -> None:
+    art = Path(__file__).resolve().parent.parent / "artifacts"
+    x = np.load(art / "x_test.npy")
+    xq = np.load(art / "x_q.npy")
+    w1 = np.load(art / "w1_fp32.npy")
+    w2 = np.load(art / "w2_fp32.npy")
+    w1q = np.load(art / "w1_q.npy")
+    w2q = np.load(art / "w2_q.npy")
+    b1 = np.load(art / "b1.npy")
+    b2 = np.load(art / "b2.npy")
+    golden = np.load(art / "golden_fp32.npy")
+
+    y_fp = np.zeros_like(golden)
+    y_i8 = np.zeros_like(golden)
+
+    lib_fp = ctypes.CDLL(str(art / "lib_fp32.so"))
+    fn_fp = lib_fp._mlir_ciface_mlp_fp32
+    fn_fp.argtypes = [
+        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32),
+        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
+    ]
+    fn_fp.restype = None
+
+    lib_i8 = ctypes.CDLL(str(art / "lib_int8.so"))
+    fn_i8 = lib_i8._mlir_ciface_mlp_int8
+    fn_i8.argtypes = [
+        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32),
+        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
+    ]
+    fn_i8.restype = None
+
+    fp_args = [
+        to_2d(x, MR2DF32, ctypes.c_float), to_2d(w1, MR2DF32, ctypes.c_float), to_1d(b1),
+        to_2d(w2, MR2DF32, ctypes.c_float), to_1d(b2), to_2d(y_fp, MR2DF32, ctypes.c_float),
+    ]
+    i8_args = [
+        to_2d(xq, MR2DI8, ctypes.c_int8), to_2d(w1q, MR2DI8, ctypes.c_int8), to_1d(b1),
+        to_2d(w2q, MR2DI8, ctypes.c_int8), to_1d(b2), to_2d(y_i8, MR2DF32, ctypes.c_float),
+    ]
+
+    t_fp = bench(fn_fp, fp_args)
+    t_i8 = bench(fn_i8, i8_args)
+
+    cos_fp = cosine_sim(y_fp, golden)
+    cos_i8 = cosine_sim(y_i8, golden)
+    err_fp = float(np.max(np.abs(y_fp - golden)))
+    err_i8 = float(np.max(np.abs(y_i8 - golden)))
+
+    fp_w_kib = (w1.nbytes + w2.nbytes) / 1024.0
+    i8_w_kib = (w1q.nbytes + w2q.nbytes) / 1024.0
+
+    print("=== FP32 vs INT8 PTQ 量化编译器实测报告 (128->256->64, B=16) ===")
+    print(f"  [FP32] weights = {fp_w_kib:6.2f} KiB | cosine = {cos_fp:.6f} | max_err = {err_fp:.3e} | avg = {t_fp:.3f} ms")
+    print(f"  [INT8] weights = {i8_w_kib:6.2f} KiB | cosine = {cos_i8:.6f} | max_err = {err_i8:.3e} | avg = {t_i8:.3f} ms")
+    print(f"  权重压缩比 : {fp_w_kib / i8_w_kib:.2f}x")
+    print(f"  CPU 耗时比 : {t_fp / t_i8:.2f}x")
+    if cos_i8 < 0.995 or err_fp >= 1e-4:
+        print("  Result: FAIL")
+        raise SystemExit(1)
+    print("  Result: PASS")
+
+
+if __name__ == "__main__":
+    main()
+```

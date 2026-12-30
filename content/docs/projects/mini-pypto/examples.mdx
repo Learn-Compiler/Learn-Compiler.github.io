@@ -1,0 +1,1555 @@
+---
+title: "完整源码实验室（15 份文件）"
+description: "mini-pypto 全套可运行源码在线浏览与一键复制，均来自 labs/02-mini-pypto/ 实测版本。"
+---
+
+> 以下全部 **15 份**源码均由 `labs/02-mini-pypto/` 实测目录原文同步生成，可直接在线复制或对照章节阅读。
+> GitHub 目录：[Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/02-mini-pypto](https://github.com/Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/02-mini-pypto)
+
+## 文件索引
+
+| 文件路径 | 语言 | 行数 |
+| --- | --- | --- |
+| [`CMakeLists.txt`](#cmakelists-txt) | `cmake` | 72 |
+| [`Makefile`](#makefile) | `makefile` | 58 |
+| [`frontend/mini_pypto.py`](#frontend-mini-pypto-py) | `python` | 207 |
+| [`include/PyPTO/PyPTODialect.h`](#include-pypto-pyptodialect-h) | `cpp` | 19 |
+| [`include/PyPTO/PyPTODialect.td`](#include-pypto-pyptodialect-td) | `llvm` | 23 |
+| [`include/PyPTO/PyPTOOps.td`](#include-pypto-pyptoops-td) | `llvm` | 82 |
+| [`include/PyPTO/PyPTOPasses.h`](#include-pypto-pyptopasses-h) | `cpp` | 10 |
+| [`include/PyPTO/PyPTOTypes.td`](#include-pypto-pyptotypes-td) | `llvm` | 23 |
+| [`lib/PyPTO/ConvertPyPTOToStandardPass.cpp`](#lib-pypto-convertpyptotostandardpass-cpp) | `cpp` | 370 |
+| [`lib/PyPTO/CoreSchedulePass.cpp`](#lib-pypto-coreschedulepass-cpp) | `cpp` | 137 |
+| [`lib/PyPTO/DoubleBufferPass.cpp`](#lib-pypto-doublebufferpass-cpp) | `cpp` | 77 |
+| [`lib/PyPTO/PyPTODialect.cpp`](#lib-pypto-pyptodialect-cpp) | `cpp` | 62 |
+| [`lib/PyPTO/TileFusionPass.cpp`](#lib-pypto-tilefusionpass-cpp) | `cpp` | 111 |
+| [`runtime/bench_and_verify.py`](#runtime-bench-and-verify-py) | `python` | 95 |
+| [`tools/mini-pypto-opt.cpp`](#tools-mini-pypto-opt-cpp) | `cpp` | 38 |
+
+---
+
+## 一键运行命令
+
+```bash
+cd labs/02-mini-pypto
+make run
+```
+
+---
+
+## `CMakeLists.txt` [#cmakelists-txt]
+
+GitHub 原文件：[`labs/02-mini-pypto/CMakeLists.txt`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/CMakeLists.txt)
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(mini_pypto LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(MLIR REQUIRED CONFIG)
+message(STATUS "Using MLIRConfig.cmake in: ${MLIR_DIR}")
+message(STATUS "LLVM version: ${LLVM_PACKAGE_VERSION}")
+
+list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}")
+list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}")
+include(TableGen)
+include(AddLLVM)
+include(AddMLIR)
+include(HandleLLVMOptions)
+
+include_directories(${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
+link_directories(${LLVM_BUILD_LIBRARY_DIR})
+add_definitions(${LLVM_DEFINITIONS})
+
+# TableGen code generation (real mlir-tblgen-19)
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/include/PyPTO)
+
+set(LLVM_TARGET_DEFINITIONS include/PyPTO/PyPTODialect.td)
+mlir_tablegen(include/PyPTO/PyPTODialect.h.inc -gen-dialect-decls -dialect=pypto)
+mlir_tablegen(include/PyPTO/PyPTODialect.cpp.inc -gen-dialect-defs -dialect=pypto)
+add_public_tablegen_target(PyPTODialectIncGen)
+
+set(LLVM_TARGET_DEFINITIONS include/PyPTO/PyPTOTypes.td)
+mlir_tablegen(include/PyPTO/PyPTOTypes.h.inc -gen-typedef-decls -typedefs-dialect=pypto)
+mlir_tablegen(include/PyPTO/PyPTOTypes.cpp.inc -gen-typedef-defs -typedefs-dialect=pypto)
+add_public_tablegen_target(PyPTOTypesIncGen)
+
+set(LLVM_TARGET_DEFINITIONS include/PyPTO/PyPTOOps.td)
+mlir_tablegen(include/PyPTO/PyPTOOps.h.inc -gen-op-decls)
+mlir_tablegen(include/PyPTO/PyPTOOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(PyPTOOpsIncGen)
+
+add_executable(mini-pypto-opt
+  lib/PyPTO/PyPTODialect.cpp
+  lib/PyPTO/TileFusionPass.cpp
+  lib/PyPTO/CoreSchedulePass.cpp
+  lib/PyPTO/DoubleBufferPass.cpp
+  lib/PyPTO/ConvertPyPTOToStandardPass.cpp
+  tools/mini-pypto-opt.cpp
+)
+
+add_dependencies(mini-pypto-opt
+  PyPTODialectIncGen
+  PyPTOTypesIncGen
+  PyPTOOpsIncGen
+)
+
+llvm_update_compile_flags(mini-pypto-opt)
+
+target_link_libraries(mini-pypto-opt PRIVATE
+  MLIRIR
+  MLIRParser
+  MLIRPass
+  MLIRSupport
+  MLIROptLib
+  MLIRFuncDialect
+  MLIRArithDialect
+  MLIRMemRefDialect
+  MLIRSCFDialect
+  MLIRTransforms
+)
+
+mlir_check_all_link_libraries(mini-pypto-opt)
+```
+
+---
+
+## `Makefile` [#makefile]
+
+GitHub 原文件：[`labs/02-mini-pypto/Makefile`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/Makefile)
+
+```makefile
+# Learn-Compiler Lab 02: mini-pypto (Huawei PyPTO-inspired MLIR Tile DSL)
+OPT := build/mini-pypto-opt
+ART := artifacts
+PY  := python3 -B
+
+# Reuse numpy from Lab 01's venv if system python lacks numpy
+NUMPY_PY := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
+
+.PHONY: all build-opt emit opt compile bench run clean
+
+all: run
+
+build-opt:
+	cmake -S . -B build -G Ninja \
+	  -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir \
+	  -DCMAKE_BUILD_TYPE=Release
+	cmake --build build -j$$(nproc)
+
+emit:
+	mkdir -p $(ART)
+	$(PY) frontend/mini_pypto.py --out $(ART)/01_pypto_raw.mlir
+
+opt:
+	# 未融合基线分析（仅调度标注，不做融合）
+	$(OPT) $(ART)/01_pypto_raw.mlir --pypto-core-schedule > $(ART)/01b_unfused_scheduled.mlir
+	# PyPTO 优化流水线：融合 -> AIC/AIV 异构调度 + 最小 tsync -> Ping-Pong 双缓冲
+	$(OPT) $(ART)/01_pypto_raw.mlir --pypto-fusion > $(ART)/02_fused.mlir
+	$(OPT) $(ART)/02_fused.mlir --pypto-core-schedule > $(ART)/03_scheduled.mlir
+	$(OPT) $(ART)/03_scheduled.mlir --pypto-double-buffer > $(ART)/04_double_buffered.mlir
+
+compile:
+	# 1) 未融合基线 -> LLVM IR -> lib_unfused.so
+	$(OPT) $(ART)/01_pypto_raw.mlir --pypto-to-standard > $(ART)/unfused_scf.mlir
+	mlir-opt-19 $(ART)/unfused_scf.mlir \
+	  --convert-scf-to-cf --expand-strided-metadata --lower-affine \
+	  --finalize-memref-to-llvm --convert-arith-to-llvm --convert-func-to-llvm \
+	  --convert-cf-to-llvm --reconcile-unrealized-casts > $(ART)/unfused_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/unfused_llvm.mlir -o $(ART)/unfused.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/unfused.ll -o $(ART)/lib_unfused.so
+	# 2) PyPTO 融合分块版 -> LLVM IR -> lib_pypto_fused.so
+	$(OPT) $(ART)/04_double_buffered.mlir --pypto-to-standard > $(ART)/fused_scf.mlir
+	mlir-opt-19 $(ART)/fused_scf.mlir \
+	  --convert-scf-to-cf --expand-strided-metadata --lower-affine \
+	  --finalize-memref-to-llvm --convert-arith-to-llvm --convert-func-to-llvm \
+	  --convert-cf-to-llvm --reconcile-unrealized-casts > $(ART)/fused_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/fused_llvm.mlir -o $(ART)/fused.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/fused.ll -o $(ART)/lib_pypto_fused.so
+
+bench:
+	$(NUMPY_PY) runtime/bench_and_verify.py \
+	  --unfused-so $(ART)/lib_unfused.so \
+	  --fused-so $(ART)/lib_pypto_fused.so \
+	  --iters 15
+
+run: build-opt emit opt compile bench
+
+clean:
+	rm -rf build $(ART)
+```
+
+---
+
+## `frontend/mini_pypto.py` [#frontend-mini-pypto-py]
+
+GitHub 原文件：[`labs/02-mini-pypto/frontend/mini_pypto.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/frontend/mini_pypto.py)
+
+```python
+"""mini-pypto Python DSL 前端：以华为 PyPTO 风格编写 Tile 核函数并生成 pypto MLIR 方言。"""
+from __future__ import annotations
+import argparse
+import ast
+import inspect
+import textwrap
+from pathlib import Path
+from typing import Dict, Tuple
+
+
+def _fmt_memref(shape: Tuple[int, int], elem: str = "f32") -> str:
+    return f"memref<{shape[0]}x{shape[1]}x{elem}>"
+
+
+def _fmt_tile(shape: Tuple[int, int], space: str = "ub", elem: str = "f32") -> str:
+    return f'!pypto.tile<{shape[0]}x{shape[1]}x{elem}, "{space}">'
+
+
+class _KernelPlaceholder:
+    def __call__(self, *args, **kwargs):
+        raise RuntimeError("mini-pypto kernel is compiled via emit_mlir(), not executed directly")
+
+
+def kernel(tile_shape: Tuple[int, int] = (64, 64)):
+    """PyPTO 风格核函数装饰器：记录 tile_shape 与源码 AST。"""
+
+    def decorator(fn):
+        fn._pypto_tile_shape = tile_shape
+        return fn
+
+    return decorator
+
+
+# 这些符号在 AST 追踪中识别，体现华为 PTO-ISA 原语
+def tload(src, space: str = "ub"): ...
+def tstore(tile, dst): ...
+def tmatmul(lhs, rhs): ...
+def tadd(lhs, rhs): ...
+def trelu(x): ...
+def alloc_gm(shape): ...
+
+
+def emit_pypto_mlir(
+    fn,
+    arg_shapes: Dict[str, Tuple[int, int]],
+    func_name: str | None = None,
+) -> str:
+    """将 @pypto.kernel 函数通过 Python AST 编译为合法的 pypto 方言 .mlir。"""
+    src = textwrap.dedent(inspect.getsource(fn))
+    tree = ast.parse(src)
+    func_def = next(n for n in tree.body if isinstance(n, ast.FunctionDef))
+    name = func_name or func_def.name
+    tm, tn = getattr(fn, "_pypto_tile_shape", (64, 64))
+
+    args_sig = []
+    # env maps Python var name -> (ssa_name, kind, shape, space)
+    env: Dict[str, Tuple[str, str, Tuple[int, int], str]] = {}
+    for arg in func_def.args.args:
+        shape = arg_shapes[arg.arg]
+        ssa = f"%{arg.arg}"
+        args_sig.append(f"{ssa}: {_fmt_memref(shape)}")
+        env[arg.arg] = (ssa, "memref", shape, "gm")
+
+    next_id = 0
+    lines = []
+
+    def fresh() -> str:
+        nonlocal next_id
+        s = f"%{next_id}"
+        next_id += 1
+        return s
+
+    for stmt in func_def.body:
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant):
+            continue  # skip docstring
+
+        if isinstance(stmt, ast.Assign):
+            target = stmt.targets[0].id
+            call = stmt.value
+            op_name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
+
+            if op_name == "alloc_gm":
+                sh = tuple(ast.literal_eval(call.args[0]))
+                ssa = fresh()
+                lines.append(f"    {ssa} = memref.alloc() : {_fmt_memref(sh)}")
+                env[target] = (ssa, "memref", sh, "gm")
+
+            elif op_name == "tload":
+                src_ssa, _, src_sh, _ = env[call.args[0].id]
+                space = "ub"
+                for kw in call.keywords:
+                    if kw.arg == "space":
+                        space = ast.literal_eval(kw.value)
+                ssa = fresh()
+                lines.append(
+                    f"    {ssa} = pypto.tload {src_ssa} "
+                    f"{{tile_m = {tm} : i64, tile_n = {tn} : i64}} "
+                    f": {_fmt_memref(src_sh)} -> {_fmt_tile(src_sh, space)}"
+                )
+                env[target] = (ssa, "tile", src_sh, space)
+
+            elif op_name == "tmatmul":
+                l_ssa, _, l_sh, _ = env[call.args[0].id]
+                r_ssa, _, r_sh, _ = env[call.args[1].id]
+                out_sh = (l_sh[0], r_sh[1])
+                ssa = fresh()
+                lines.append(
+                    f"    {ssa} = pypto.tmatmul {l_ssa}, {r_ssa} : "
+                    f"({_fmt_tile(l_sh, env[call.args[0].id][3])}, "
+                    f"{_fmt_tile(r_sh, env[call.args[1].id][3])}) -> {_fmt_tile(out_sh, 'ub')}"
+                )
+                env[target] = (ssa, "tile", out_sh, "ub")
+
+            elif op_name == "tadd":
+                l_ssa, _, l_sh, l_sp = env[call.args[0].id]
+                r_ssa, _, r_sh, r_sp = env[call.args[1].id]
+                out_sh = (max(l_sh[0], r_sh[0]), max(l_sh[1], r_sh[1]))
+                ssa = fresh()
+                lines.append(
+                    f"    {ssa} = pypto.tadd {l_ssa}, {r_ssa} : "
+                    f"({_fmt_tile(l_sh, l_sp)}, {_fmt_tile(r_sh, r_sp)}) -> {_fmt_tile(out_sh, 'ub')}"
+                )
+                env[target] = (ssa, "tile", out_sh, "ub")
+
+            elif op_name == "trelu":
+                x_ssa, _, x_sh, x_sp = env[call.args[0].id]
+                ssa = fresh()
+                lines.append(
+                    f"    {ssa} = pypto.trelu {x_ssa} : "
+                    f"{_fmt_tile(x_sh, x_sp)} -> {_fmt_tile(x_sh, 'ub')}"
+                )
+                env[target] = (ssa, "tile", x_sh, "ub")
+
+            else:
+                raise NotImplementedError(f"Unsupported mini-pypto op: {op_name}")
+
+        elif isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call):
+            call = stmt.value
+            op_name = call.func.attr if isinstance(call.func, ast.Attribute) else call.func.id
+            if op_name == "tstore":
+                t_ssa, _, t_sh, t_sp = env[call.args[0].id]
+                d_ssa, _, d_sh, _ = env[call.args[1].id]
+                lines.append(
+                    f"    pypto.tstore {t_ssa}, {d_ssa} : {_fmt_tile(t_sh, t_sp)}, {_fmt_memref(d_sh)}"
+                )
+            else:
+                raise NotImplementedError(f"Unsupported statement call: {op_name}")
+        else:
+            raise NotImplementedError(f"Unsupported AST stmt: {type(stmt).__name__}")
+
+    header = f"// Generated by mini-pypto DSL (@kernel tile_shape=({tm}, {tn}))\n"
+    return "\n".join([
+        header + "module {",
+        f"  func.func @{name}({', '.join(args_sig)}) attributes {{llvm.emit_c_interface}} {{",
+        *lines,
+        "    return",
+        "  }",
+        "}",
+        "",
+    ])
+
+
+# ============================================================
+# 示例核函数：未融合（显式中间 GM 往返），交给 --pypto-fusion 自动优化！
+# ============================================================
+@kernel(tile_shape=(64, 64))
+def linear_relu_kernel(A, B, Bias, Out):
+    """C = ReLU(A @ B + Bias) —— 模拟逐算子写回 GM 的原始图，供 MLIR Pass 自动融合"""
+    tmp_mm = alloc_gm((256, 256))
+    a_t = tload(A, space="l1")
+    b_t = tload(B, space="l1")
+    mm_t = tmatmul(a_t, b_t)
+    tstore(mm_t, tmp_mm)
+
+    mm_reload = tload(tmp_mm, space="ub")
+    bias_t = tload(Bias, space="ub")
+    add_t = tadd(mm_reload, bias_t)
+    tmp_add = alloc_gm((256, 256))
+    tstore(add_t, tmp_add)
+
+    add_reload = tload(tmp_add, space="ub")
+    out_t = trelu(add_reload)
+    tstore(out_t, Out)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out", type=Path, required=True)
+    args = parser.parse_args()
+
+    mlir = emit_pypto_mlir(
+        linear_relu_kernel,
+        {
+            "A": (256, 256),
+            "B": (256, 256),
+            "Bias": (1, 256),
+            "Out": (256, 256),
+        },
+        func_name="linear_relu",
+    )
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    args.out.write_text(mlir, encoding="utf-8")
+    print(f"[mini-pypto] wrote {args.out} ({len(mlir.splitlines())} lines)")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `include/PyPTO/PyPTODialect.h` [#include-pypto-pyptodialect-h]
+
+GitHub 原文件：[`labs/02-mini-pypto/include/PyPTO/PyPTODialect.h`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/include/PyPTO/PyPTODialect.h)
+
+```cpp
+#ifndef PYPTO_DIALECT_H
+#define PYPTO_DIALECT_H
+
+#include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Dialect.h"
+#include "mlir/IR/OpDefinition.h"
+#include "mlir/Interfaces/SideEffectInterfaces.h"
+
+#include "PyPTO/PyPTODialect.h.inc"
+
+#define GET_TYPEDEF_CLASSES
+#include "PyPTO/PyPTOTypes.h.inc"
+
+#define GET_OP_CLASSES
+#include "PyPTO/PyPTOOps.h.inc"
+
+#endif // PYPTO_DIALECT_H
+```
+
+---
+
+## `include/PyPTO/PyPTODialect.td` [#include-pypto-pyptodialect-td]
+
+GitHub 原文件：[`labs/02-mini-pypto/include/PyPTO/PyPTODialect.td`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/include/PyPTO/PyPTODialect.td)
+
+```llvm
+#ifndef PYPTO_DIALECT_TD
+#define PYPTO_DIALECT_TD
+
+include "mlir/IR/OpBase.td"
+
+def PyPTO_Dialect : Dialect {
+  let name = "pypto";
+  let summary = "Mini Huawei PyPTO / PTO-ISA inspired tile dialect for teaching";
+  let description = [{
+    A lightweight MLIR dialect modeling core concepts from Huawei PyPTO:
+    - Explicit memory spaces (gm, l1, ub) and tile types (!pypto.tile)
+    - Tile movement primitives (tload, tstore)
+    - Cube (AIC) vs Vector (AIV) compute ops (tmatmul, tadd, trelu)
+    - Explicit cross-core pipeline synchronization (tsync)
+  }];
+  let cppNamespace = "::mlir::pypto";
+  let useDefaultTypePrinterParser = 1;
+}
+
+class PyPTO_Op<string mnemonic, list<Trait> traits = []>
+    : Op<PyPTO_Dialect, mnemonic, traits>;
+
+#endif // PYPTO_DIALECT_TD
+```
+
+---
+
+## `include/PyPTO/PyPTOOps.td` [#include-pypto-pyptoops-td]
+
+GitHub 原文件：[`labs/02-mini-pypto/include/PyPTO/PyPTOOps.td`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/include/PyPTO/PyPTOOps.td)
+
+```llvm
+#ifndef PYPTO_OPS_TD
+#define PYPTO_OPS_TD
+
+include "PyPTO/PyPTODialect.td"
+include "PyPTO/PyPTOTypes.td"
+include "mlir/Interfaces/SideEffectInterfaces.td"
+
+// GM (memref) -> on-chip tile (l1 / ub)
+def PyPTO_TLoadOp : PyPTO_Op<"tload"> {
+  let summary = "Explicit tile load from Global Memory (GM) to on-chip L1/UB";
+  let arguments = (ins
+    AnyMemRef:$src,
+    OptionalAttr<I64Attr>:$tile_m,
+    OptionalAttr<I64Attr>:$tile_n,
+    OptionalAttr<BoolAttr>:$ping_pong,
+    OptionalAttr<I64Attr>:$buffer_slot,
+    OptionalAttr<StrAttr>:$pipeline_stage
+  );
+  let results = (outs PyPTO_TileType:$result);
+  let assemblyFormat = "$src attr-dict `:` type($src) `->` type($result)";
+}
+
+// on-chip tile (l1 / ub) -> GM (memref)
+def PyPTO_TStoreOp : PyPTO_Op<"tstore"> {
+  let summary = "Explicit tile store from on-chip L1/UB back to Global Memory (GM)";
+  let arguments = (ins
+    PyPTO_TileType:$src,
+    AnyMemRef:$dst,
+    OptionalAttr<BoolAttr>:$ping_pong,
+    OptionalAttr<I64Attr>:$buffer_slot,
+    OptionalAttr<StrAttr>:$pipeline_stage
+  );
+  let assemblyFormat = "$src `,` $dst attr-dict `:` type($src) `,` type($dst)";
+}
+
+// Cube / AIC matrix multiply tile op
+def PyPTO_TMatmulOp : PyPTO_Op<"tmatmul", [Pure]> {
+  let summary = "Tile matrix multiplication mapped to Cube/AIC core";
+  let arguments = (ins
+    PyPTO_TileType:$lhs,
+    PyPTO_TileType:$rhs,
+    OptionalAttr<StrAttr>:$core
+  );
+  let results = (outs PyPTO_TileType:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` `(` type($lhs) `,` type($rhs) `)` `->` type($result)";
+}
+
+// Vector / AIV elementwise or bias add tile op
+def PyPTO_TAddOp : PyPTO_Op<"tadd", [Pure]> {
+  let summary = "Tile elementwise / broadcast add mapped to Vector/AIV core";
+  let arguments = (ins
+    PyPTO_TileType:$lhs,
+    PyPTO_TileType:$rhs,
+    OptionalAttr<StrAttr>:$core
+  );
+  let results = (outs PyPTO_TileType:$result);
+  let assemblyFormat = "$lhs `,` $rhs attr-dict `:` `(` type($lhs) `,` type($rhs) `)` `->` type($result)";
+}
+
+// Vector / AIV ReLU activation tile op
+def PyPTO_TReluOp : PyPTO_Op<"trelu", [Pure]> {
+  let summary = "Tile ReLU activation mapped to Vector/AIV core";
+  let arguments = (ins
+    PyPTO_TileType:$input,
+    OptionalAttr<StrAttr>:$core
+  );
+  let results = (outs PyPTO_TileType:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `->` type($result)";
+}
+
+// Explicit cross-core synchronization (models AIC <-> AIV set_flag/wait_flag)
+def PyPTO_TSyncOp : PyPTO_Op<"tsync"> {
+  let summary = "Explicit pipeline synchronization token between AIC and AIV cores";
+  let arguments = (ins
+    StrAttr:$from_core,
+    StrAttr:$to_core,
+    I64Attr:$event_id
+  );
+  let assemblyFormat = "attr-dict";
+}
+
+#endif // PYPTO_OPS_TD
+```
+
+---
+
+## `include/PyPTO/PyPTOPasses.h` [#include-pypto-pyptopasses-h]
+
+GitHub 原文件：[`labs/02-mini-pypto/include/PyPTO/PyPTOPasses.h`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/include/PyPTO/PyPTOPasses.h)
+
+```cpp
+#ifndef PYPTO_PASSES_H
+#define PYPTO_PASSES_H
+
+namespace mlir::pypto {
+
+void registerPyPTOPasses();
+
+} // namespace mlir::pypto
+
+#endif // PYPTO_PASSES_H
+```
+
+---
+
+## `include/PyPTO/PyPTOTypes.td` [#include-pypto-pyptotypes-td]
+
+GitHub 原文件：[`labs/02-mini-pypto/include/PyPTO/PyPTOTypes.td`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/include/PyPTO/PyPTOTypes.td)
+
+```llvm
+#ifndef PYPTO_TYPES_TD
+#define PYPTO_TYPES_TD
+
+include "mlir/IR/AttrTypeBase.td"
+include "PyPTO/PyPTODialect.td"
+
+class PyPTO_Type<string name, string typeMnemonic, list<Trait> traits = []>
+    : TypeDef<PyPTO_Dialect, name, traits> {
+  let mnemonic = typeMnemonic;
+}
+
+def PyPTO_TileType : PyPTO_Type<"Tile", "tile"> {
+  let summary = "On-chip tile stored in a specific Ascend-like memory space";
+  let parameters = (ins
+    "int64_t":$rows,
+    "int64_t":$cols,
+    "mlir::Type":$elementType,
+    StringRefParameter<"memory space (gm|l1|ub)">:$space
+  );
+  let hasCustomAssemblyFormat = 1;
+}
+
+#endif // PYPTO_TYPES_TD
+```
+
+---
+
+## `lib/PyPTO/ConvertPyPTOToStandardPass.cpp` [#lib-pypto-convertpyptotostandardpass-cpp]
+
+GitHub 原文件：[`labs/02-mini-pypto/lib/PyPTO/ConvertPyPTOToStandardPass.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/lib/PyPTO/ConvertPyPTOToStandardPass.cpp)
+
+```cpp
+#include "PyPTO/PyPTODialect.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+using namespace mlir::pypto;
+
+namespace {
+
+/// 降级 Pass：把 pypto 方言降级为标准 memref + scf.for + arith
+/// 同时兼容两条路径：
+/// 1) 未融合（IR 中仍存在中间 tstore/tload）：按算子逐个发射全矩阵循环 + 全局临时缓冲；
+/// 2) 融合分块（--pypto-fusion 消除了中间 GM 往返）：发射按 tile_shape 切块的单一
+///    L1 驻留融合循环（matmul i-k-j -> bias add -> relu -> store），显著提升局部性！
+struct ConvertPyPTOToStandardPass
+    : public PassWrapper<ConvertPyPTOToStandardPass,
+                         OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(ConvertPyPTOToStandardPass)
+
+  StringRef getArgument() const final { return "pypto-to-standard"; }
+  StringRef getDescription() const final {
+    return "Lower pypto tile dialect to standard memref + scf.for + arith loops";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<arith::ArithDialect, memref::MemRefDialect,
+                    scf::SCFDialect>();
+  }
+
+  static void emitMatmulLoop(OpBuilder &b, Location loc, Value A, Value B,
+                             Value C, int64_t M, int64_t N, int64_t K,
+                             bool ikjOrder) {
+    Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+    Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+    Value cM = b.create<arith::ConstantIndexOp>(loc, M);
+    Value cN = b.create<arith::ConstantIndexOp>(loc, N);
+    Value cK = b.create<arith::ConstantIndexOp>(loc, K);
+    Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
+
+    // 清零 C
+    auto zI = b.create<scf::ForOp>(loc, c0, cM, c1);
+    b.setInsertionPointToStart(zI.getBody());
+    auto zJ = b.create<scf::ForOp>(loc, c0, cN, c1);
+    b.setInsertionPointToStart(zJ.getBody());
+    b.create<memref::StoreOp>(loc, zero, C,
+                              ValueRange{zI.getInductionVar(),
+                                         zJ.getInductionVar()});
+    b.setInsertionPointAfter(zI);
+
+    if (!ikjOrder) {
+      // 标准 i-j-k（B 跨步访问，局部性差）
+      auto fI = b.create<scf::ForOp>(loc, c0, cM, c1);
+      b.setInsertionPointToStart(fI.getBody());
+      auto fJ = b.create<scf::ForOp>(loc, c0, cN, c1);
+      b.setInsertionPointToStart(fJ.getBody());
+      auto fK = b.create<scf::ForOp>(loc, c0, cK, c1);
+      b.setInsertionPointToStart(fK.getBody());
+      Value aVal = b.create<memref::LoadOp>(
+          loc, A, ValueRange{fI.getInductionVar(), fK.getInductionVar()});
+      Value bVal = b.create<memref::LoadOp>(
+          loc, B, ValueRange{fK.getInductionVar(), fJ.getInductionVar()});
+      Value cVal = b.create<memref::LoadOp>(
+          loc, C, ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+      Value prod = b.create<arith::MulFOp>(loc, aVal, bVal);
+      Value sum = b.create<arith::AddFOp>(loc, cVal, prod);
+      b.create<memref::StoreOp>(
+          loc, sum, C, ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+      b.setInsertionPointAfter(fI);
+    } else {
+      // i-k-j（顺序流式读写，对 CPU 向量化与缓存极度友好）
+      auto fI = b.create<scf::ForOp>(loc, c0, cM, c1);
+      b.setInsertionPointToStart(fI.getBody());
+      auto fK = b.create<scf::ForOp>(loc, c0, cK, c1);
+      b.setInsertionPointToStart(fK.getBody());
+      Value aVal = b.create<memref::LoadOp>(
+          loc, A, ValueRange{fI.getInductionVar(), fK.getInductionVar()});
+      auto fJ = b.create<scf::ForOp>(loc, c0, cN, c1);
+      b.setInsertionPointToStart(fJ.getBody());
+      Value bVal = b.create<memref::LoadOp>(
+          loc, B, ValueRange{fK.getInductionVar(), fJ.getInductionVar()});
+      Value cVal = b.create<memref::LoadOp>(
+          loc, C, ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+      Value prod = b.create<arith::MulFOp>(loc, aVal, bVal);
+      Value sum = b.create<arith::AddFOp>(loc, cVal, prod);
+      b.create<memref::StoreOp>(
+          loc, sum, C, ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+      b.setInsertionPointAfter(fI);
+    }
+  }
+
+  void runOnOperation() override {
+    func::FuncOp func = getOperation();
+    Location loc = func.getLoc();
+    OpBuilder b(func.getContext());
+
+    // 检测是否已经由 --pypto-fusion 消除了中间 tstore->tload
+    int64_t storeCount = 0;
+    int64_t tileM = 64, tileN = 64;
+    func.walk([&](Operation *op) {
+      if (isa<TStoreOp>(op))
+        storeCount++;
+      if (auto ld = dyn_cast<TLoadOp>(op)) {
+        if (ld.getTileM())
+          tileM = *ld.getTileM();
+        if (ld.getTileN())
+          tileN = *ld.getTileN();
+      }
+    });
+
+    // 路径 A：已融合且为 MatMul -> Add -> ReLU -> Store 经典结构 -> 发射 L1 分块融合核
+    if (storeCount == 1 && func.getNumArguments() == 4) {
+      Block &entry = func.getBody().front();
+      TMatmulOp mmOp;
+      TAddOp addOp;
+      TReluOp reluOp;
+      TStoreOp stOp;
+      for (Operation &op : entry) {
+        if (auto m = dyn_cast<TMatmulOp>(&op))
+          mmOp = m;
+        if (auto a = dyn_cast<TAddOp>(&op))
+          addOp = a;
+        if (auto r = dyn_cast<TReluOp>(&op))
+          reluOp = r;
+        if (auto s = dyn_cast<TStoreOp>(&op))
+          stOp = s;
+      }
+      if (mmOp && addOp && reluOp && stOp) {
+        Value A = func.getArgument(0);
+        Value B = func.getArgument(1);
+        Value Bias = func.getArgument(2);
+        Value Out = func.getArgument(3);
+        auto aTy = cast<MemRefType>(A.getType());
+        auto bTy = cast<MemRefType>(B.getType());
+        int64_t M = aTy.getDimSize(0);
+        int64_t K = aTy.getDimSize(1);
+        int64_t N = bTy.getDimSize(1);
+        int64_t tM = std::min(tileM, M);
+        int64_t tN = std::min(tileN, N);
+        int64_t tK = std::min<int64_t>(64, K);
+
+        // 清空原 pypto op，改为单一分块融合循环
+        SmallVector<Operation *> oldOps;
+        for (Operation &op : entry) {
+          if (!isa<func::ReturnOp>(&op))
+            oldOps.push_back(&op);
+        }
+        b.setInsertionPointToStart(&entry);
+
+        Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+        Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+        Value cM = b.create<arith::ConstantIndexOp>(loc, M);
+        Value cN = b.create<arith::ConstantIndexOp>(loc, N);
+        Value cK = b.create<arith::ConstantIndexOp>(loc, K);
+        Value ctM = b.create<arith::ConstantIndexOp>(loc, tM);
+        Value ctN = b.create<arith::ConstantIndexOp>(loc, tN);
+        Value ctK = b.create<arith::ConstantIndexOp>(loc, tK);
+        Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
+
+        // 仅分配一块极小的片上 UB Tile 缓冲 (64x64 f32 = 16 KiB，常驻 L1d!)
+        auto tileMemTy = MemRefType::get({tM, tN}, b.getF32Type());
+        Value ubTile = b.create<memref::AllocaOp>(loc, tileMemTy);
+
+        auto loopI = b.create<scf::ForOp>(loc, c0, cM, ctM);
+        b.setInsertionPointToStart(loopI.getBody());
+        Value i0 = loopI.getInductionVar();
+
+        auto loopJ = b.create<scf::ForOp>(loc, c0, cN, ctN);
+        b.setInsertionPointToStart(loopJ.getBody());
+        Value j0 = loopJ.getInductionVar();
+
+        // 1) 清零片上 Tile 缓冲
+        auto zI = b.create<scf::ForOp>(loc, c0, ctM, c1);
+        b.setInsertionPointToStart(zI.getBody());
+        auto zJ = b.create<scf::ForOp>(loc, c0, ctN, c1);
+        b.setInsertionPointToStart(zJ.getBody());
+        b.create<memref::StoreOp>(loc, zero, ubTile,
+                                  ValueRange{zI.getInductionVar(),
+                                             zJ.getInductionVar()});
+        b.setInsertionPointAfter(zI);
+
+        // 2) AIC: 分块矩阵乘 (i-k-j 顺序，高度缓存友好)
+        auto loopK = b.create<scf::ForOp>(loc, c0, cK, ctK);
+        b.setInsertionPointToStart(loopK.getBody());
+        Value k0 = loopK.getInductionVar();
+
+        auto ti = b.create<scf::ForOp>(loc, c0, ctM, c1);
+        b.setInsertionPointToStart(ti.getBody());
+        Value gi = b.create<arith::AddIOp>(loc, i0, ti.getInductionVar());
+        auto tk = b.create<scf::ForOp>(loc, c0, ctK, c1);
+        b.setInsertionPointToStart(tk.getBody());
+        Value gk = b.create<arith::AddIOp>(loc, k0, tk.getInductionVar());
+        Value aVal = b.create<memref::LoadOp>(loc, A, ValueRange{gi, gk});
+        auto tj = b.create<scf::ForOp>(loc, c0, ctN, c1);
+        b.setInsertionPointToStart(tj.getBody());
+        Value gj = b.create<arith::AddIOp>(loc, j0, tj.getInductionVar());
+        Value bVal = b.create<memref::LoadOp>(loc, B, ValueRange{gk, gj});
+        Value cVal = b.create<memref::LoadOp>(
+            loc, ubTile, ValueRange{ti.getInductionVar(), tj.getInductionVar()});
+        Value mac = b.create<arith::AddFOp>(
+            loc, cVal, b.create<arith::MulFOp>(loc, aVal, bVal));
+        b.create<memref::StoreOp>(
+            loc, mac, ubTile,
+            ValueRange{ti.getInductionVar(), tj.getInductionVar()});
+        b.setInsertionPointAfter(loopK);
+
+        // 3) AIV (片上融合！): Bias Add + ReLU + 一次性写回 GM Out
+        auto ei = b.create<scf::ForOp>(loc, c0, ctM, c1);
+        b.setInsertionPointToStart(ei.getBody());
+        Value egi = b.create<arith::AddIOp>(loc, i0, ei.getInductionVar());
+        auto ej = b.create<scf::ForOp>(loc, c0, ctN, c1);
+        b.setInsertionPointToStart(ej.getBody());
+        Value egj = b.create<arith::AddIOp>(loc, j0, ej.getInductionVar());
+        Value tVal = b.create<memref::LoadOp>(
+            loc, ubTile, ValueRange{ei.getInductionVar(), ej.getInductionVar()});
+        Value biasVal = b.create<memref::LoadOp>(loc, Bias, ValueRange{c0, egj});
+        Value added = b.create<arith::AddFOp>(loc, tVal, biasVal);
+        Value relued = b.create<arith::MaximumFOp>(loc, added, zero);
+        b.create<memref::StoreOp>(loc, relued, Out, ValueRange{egi, egj});
+
+        for (Operation *old : llvm::reverse(oldOps))
+          old->erase();
+
+        llvm::errs() << "[pypto-to-standard] lowered FUSED tiled kernel ("
+                     << tM << "x" << tN << "x" << tK
+                     << ", single 16 KiB UB tile, zero GM intermediates)\n";
+        return;
+      }
+    }
+
+    // 路径 B：未融合基线（逐算子分配/读写 GM 临时矩阵，忠实模拟 unfused 执行）
+    DenseMap<Value, Value> tileToMemref;
+    SmallVector<Operation *> toErase;
+    SmallVector<Value> tempAllocs;
+
+    for (Operation &op : func.getBody().front()) {
+      if (auto ld = dyn_cast<TLoadOp>(&op)) {
+        tileToMemref[ld.getResult()] = ld.getSrc();
+        toErase.push_back(ld);
+      } else if (auto st = dyn_cast<TStoreOp>(&op)) {
+        Value srcMem = tileToMemref.lookup(st.getSrc());
+        Value dstMem = st.getDst();
+        auto ty = cast<MemRefType>(dstMem.getType());
+        if (srcMem != dstMem) {
+          b.setInsertionPoint(st);
+          Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+          Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+          Value cM = b.create<arith::ConstantIndexOp>(loc, ty.getDimSize(0));
+          Value cN = b.create<arith::ConstantIndexOp>(loc, ty.getDimSize(1));
+          auto fI = b.create<scf::ForOp>(loc, c0, cM, c1);
+          b.setInsertionPointToStart(fI.getBody());
+          auto fJ = b.create<scf::ForOp>(loc, c0, cN, c1);
+          b.setInsertionPointToStart(fJ.getBody());
+          Value v = b.create<memref::LoadOp>(
+              loc, srcMem,
+              ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+          b.create<memref::StoreOp>(
+              loc, v, dstMem,
+              ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+        }
+        toErase.push_back(st);
+      } else if (auto mm = dyn_cast<TMatmulOp>(&op)) {
+        b.setInsertionPoint(mm);
+        Value A = tileToMemref.lookup(mm.getLhs());
+        Value B = tileToMemref.lookup(mm.getRhs());
+        auto resTy = cast<TileType>(mm.getResult().getType());
+        auto mTy = MemRefType::get({resTy.getRows(), resTy.getCols()},
+                                   resTy.getElementType());
+        Value out = b.create<memref::AllocOp>(loc, mTy);
+        tempAllocs.push_back(out);
+        int64_t K = cast<MemRefType>(A.getType()).getDimSize(1);
+        emitMatmulLoop(b, loc, A, B, out, resTy.getRows(), resTy.getCols(), K,
+                       /*ikjOrder=*/false);
+        tileToMemref[mm.getResult()] = out;
+        toErase.push_back(mm);
+      } else if (auto add = dyn_cast<TAddOp>(&op)) {
+        b.setInsertionPoint(add);
+        Value L = tileToMemref.lookup(add.getLhs());
+        Value R = tileToMemref.lookup(add.getRhs());
+        auto resTy = cast<TileType>(add.getResult().getType());
+        auto mTy = MemRefType::get({resTy.getRows(), resTy.getCols()},
+                                   resTy.getElementType());
+        auto rTy = cast<MemRefType>(R.getType());
+        Value out = b.create<memref::AllocOp>(loc, mTy);
+        tempAllocs.push_back(out);
+        Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+        Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+        Value cM = b.create<arith::ConstantIndexOp>(loc, resTy.getRows());
+        Value cN = b.create<arith::ConstantIndexOp>(loc, resTy.getCols());
+        auto fI = b.create<scf::ForOp>(loc, c0, cM, c1);
+        b.setInsertionPointToStart(fI.getBody());
+        auto fJ = b.create<scf::ForOp>(loc, c0, cN, c1);
+        b.setInsertionPointToStart(fJ.getBody());
+        Value lv = b.create<memref::LoadOp>(
+            loc, L, ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+        Value ri = (rTy.getDimSize(0) == 1) ? c0 : fI.getInductionVar();
+        Value rv =
+            b.create<memref::LoadOp>(loc, R, ValueRange{ri, fJ.getInductionVar()});
+        Value sum = b.create<arith::AddFOp>(loc, lv, rv);
+        b.create<memref::StoreOp>(
+            loc, sum, out,
+            ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+        tileToMemref[add.getResult()] = out;
+        toErase.push_back(add);
+      } else if (auto relu = dyn_cast<TReluOp>(&op)) {
+        b.setInsertionPoint(relu);
+        Value X = tileToMemref.lookup(relu.getInput());
+        auto resTy = cast<TileType>(relu.getResult().getType());
+        auto mTy = MemRefType::get({resTy.getRows(), resTy.getCols()},
+                                   resTy.getElementType());
+        Value out = b.create<memref::AllocOp>(loc, mTy);
+        tempAllocs.push_back(out);
+        Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
+        Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+        Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+        Value cM = b.create<arith::ConstantIndexOp>(loc, resTy.getRows());
+        Value cN = b.create<arith::ConstantIndexOp>(loc, resTy.getCols());
+        auto fI = b.create<scf::ForOp>(loc, c0, cM, c1);
+        b.setInsertionPointToStart(fI.getBody());
+        auto fJ = b.create<scf::ForOp>(loc, c0, cN, c1);
+        b.setInsertionPointToStart(fJ.getBody());
+        Value xv = b.create<memref::LoadOp>(
+            loc, X, ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+        Value rv = b.create<arith::MaximumFOp>(loc, xv, zero);
+        b.create<memref::StoreOp>(
+            loc, rv, out,
+            ValueRange{fI.getInductionVar(), fJ.getInductionVar()});
+        tileToMemref[relu.getResult()] = out;
+        toErase.push_back(relu);
+      } else if (isa<TSyncOp>(&op)) {
+        toErase.push_back(&op);
+      }
+    }
+
+    for (Operation *old : llvm::reverse(toErase))
+      old->erase();
+
+    // 释放所有临时缓冲区，确保 benchmark 多次调用零泄漏
+    Operation *term = func.getBody().front().getTerminator();
+    b.setInsertionPoint(term);
+    for (Operation &op : func.getBody().front()) {
+      if (auto al = dyn_cast<memref::AllocOp>(&op)) {
+        if (!llvm::is_contained(tempAllocs, al.getResult()))
+          tempAllocs.push_back(al.getResult());
+      }
+    }
+    for (Value buf : tempAllocs) {
+      b.create<memref::DeallocOp>(loc, buf);
+    }
+
+    llvm::errs() << "[pypto-to-standard] lowered UNFUSED operator-by-operator kernel\n";
+  }
+};
+
+} // namespace
+
+namespace mlir::pypto {
+std::unique_ptr<Pass> createConvertPyPTOToStandardPass() {
+  return std::make_unique<ConvertPyPTOToStandardPass>();
+}
+void registerConvertPyPTOToStandardPass() {
+  PassRegistration<ConvertPyPTOToStandardPass>();
+}
+} // namespace mlir::pypto
+```
+
+---
+
+## `lib/PyPTO/CoreSchedulePass.cpp` [#lib-pypto-coreschedulepass-cpp]
+
+GitHub 原文件：[`labs/02-mini-pypto/lib/PyPTO/CoreSchedulePass.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/lib/PyPTO/CoreSchedulePass.cpp)
+
+```cpp
+#include "PyPTO/PyPTODialect.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+using namespace mlir::pypto;
+
+namespace {
+
+int64_t calcBytes(MemRefType ty) {
+  if (!ty || !ty.hasStaticShape())
+    return 0;
+  return ty.getNumElements() *
+         std::max<int64_t>(1, ty.getElementTypeBitWidth() / 8);
+}
+
+/// 核心优化 Pass 2：AIC / AIV 异构核调度与最小跨核同步插入
+/// 体现华为昇腾 DaVinci 架构核心思想：
+/// - tmatmul -> AIC (Cube 单元)
+/// - tadd / trelu -> AIV (Vector 单元)
+/// - 仅在真正发生 core 切换（如 AIC -> AIV）的边界插入 pypto.tsync！
+/// 同时输出算术强度 (FLOPs / GM Byte) 诊断报告。
+struct CoreSchedulePass
+    : public PassWrapper<CoreSchedulePass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(CoreSchedulePass)
+
+  StringRef getArgument() const final { return "pypto-core-schedule"; }
+  StringRef getDescription() const final {
+    return "Assign AIC/AIV cores, insert minimal tsync barriers, and report arithmetic intensity";
+  }
+
+  void runOnOperation() override {
+    func::FuncOp func = getOperation();
+    OpBuilder builder(func.getContext());
+
+    int64_t aicOps = 0, aivOps = 0, syncCount = 0;
+    int64_t gmReadBytes = 0, gmWriteBytes = 0;
+    int64_t totalFlops = 0;
+
+    // 1) 为每个计算算子标记所属异构核心
+    func.walk([&](Operation *op) {
+      if (auto mm = dyn_cast<TMatmulOp>(op)) {
+        mm.setCoreAttr(builder.getStringAttr("aic"));
+        aicOps++;
+        auto lhs = cast<TileType>(mm.getLhs().getType());
+        auto rhs = cast<TileType>(mm.getRhs().getType());
+        // 2 * M * N * K FLOPs
+        totalFlops += 2 * lhs.getRows() * rhs.getCols() * lhs.getCols();
+      } else if (auto add = dyn_cast<TAddOp>(op)) {
+        add.setCoreAttr(builder.getStringAttr("aiv"));
+        aivOps++;
+        auto res = cast<TileType>(add.getResult().getType());
+        totalFlops += res.getRows() * res.getCols();
+      } else if (auto relu = dyn_cast<TReluOp>(op)) {
+        relu.setCoreAttr(builder.getStringAttr("aiv"));
+        aivOps++;
+        auto res = cast<TileType>(relu.getResult().getType());
+        totalFlops += res.getRows() * res.getCols();
+      } else if (auto ld = dyn_cast<TLoadOp>(op)) {
+        gmReadBytes += calcBytes(cast<MemRefType>(ld.getSrc().getType()));
+      } else if (auto st = dyn_cast<TStoreOp>(op)) {
+        gmWriteBytes += calcBytes(cast<MemRefType>(st.getDst().getType()));
+      }
+    });
+
+    // 2) 仅在核心切换边界插入最小 pypto.tsync
+    auto getCore = [](Operation *op) -> StringRef {
+      if (!op)
+        return "";
+      if (auto attr = op->getAttrOfType<StringAttr>("core"))
+        return attr.getValue();
+      return "";
+    };
+
+    Block &entry = func.getBody().front();
+    SmallVector<Operation *> ops;
+    for (Operation &op : entry)
+      ops.push_back(&op);
+
+    for (Operation *op : ops) {
+      StringRef myCore = getCore(op);
+      if (myCore.empty())
+        continue;
+      bool needSync = false;
+      StringRef fromCore;
+      for (Value v : op->getOperands()) {
+        Operation *def = v.getDefiningOp();
+        StringRef defCore = getCore(def);
+        if (!defCore.empty() && defCore != myCore) {
+          needSync = true;
+          fromCore = defCore;
+          break;
+        }
+      }
+      if (needSync) {
+        builder.setInsertionPoint(op);
+        builder.create<TSyncOp>(
+            op->getLoc(), builder.getStringAttr(fromCore),
+            builder.getStringAttr(myCore),
+            builder.getI64IntegerAttr(syncCount));
+        syncCount++;
+      }
+    }
+
+    int64_t totalGmBytes = gmReadBytes + gmWriteBytes;
+    double arithIntensity =
+        totalGmBytes > 0 ? static_cast<double>(totalFlops) / totalGmBytes : 0.0;
+
+    func->setAttr("pypto.aic_ops", builder.getI64IntegerAttr(aicOps));
+    func->setAttr("pypto.aiv_ops", builder.getI64IntegerAttr(aivOps));
+    func->setAttr("pypto.tsync_count", builder.getI64IntegerAttr(syncCount));
+    func->setAttr("pypto.gm_bytes", builder.getI64IntegerAttr(totalGmBytes));
+    func->setAttr("pypto.total_flops", builder.getI64IntegerAttr(totalFlops));
+
+    llvm::errs() << "[pypto-core-schedule] @" << func.getName()
+                 << ": AIC=" << aicOps << ", AIV=" << aivOps
+                 << ", tsync=" << syncCount
+                 << ", GM=" << (totalGmBytes / 1024.0) << " KiB"
+                 << " (R=" << (gmReadBytes / 1024.0)
+                 << ", W=" << (gmWriteBytes / 1024.0) << ")"
+                 << ", FLOPs=" << (totalFlops / 1e6) << "M"
+                 << ", AI=" << arithIntensity << " FLOPs/Byte\n";
+  }
+};
+
+} // namespace
+
+namespace mlir::pypto {
+std::unique_ptr<Pass> createCoreSchedulePass() {
+  return std::make_unique<CoreSchedulePass>();
+}
+void registerCoreSchedulePass() { PassRegistration<CoreSchedulePass>(); }
+} // namespace mlir::pypto
+```
+
+---
+
+## `lib/PyPTO/DoubleBufferPass.cpp` [#lib-pypto-doublebufferpass-cpp]
+
+GitHub 原文件：[`labs/02-mini-pypto/lib/PyPTO/DoubleBufferPass.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/lib/PyPTO/DoubleBufferPass.cpp)
+
+```cpp
+#include "PyPTO/PyPTODialect.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+using namespace mlir::pypto;
+
+namespace {
+
+/// 核心优化 Pass 3：Ping-Pong 双缓冲规划（Double Buffering）
+/// 给 tile tload / tstore 标注 buffer_slot (0/1) 与流水阶段，
+/// 并计算单缓冲 vs 双缓冲的片上 UB/L1 峰值容量（硬件教学模型）。
+struct DoubleBufferPass
+    : public PassWrapper<DoubleBufferPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(DoubleBufferPass)
+
+  StringRef getArgument() const final { return "pypto-double-buffer"; }
+  StringRef getDescription() const final {
+    return "Annotate Ping-Pong double-buffer slots and compute on-chip buffer footprint";
+  }
+
+  void runOnOperation() override {
+    func::FuncOp func = getOperation();
+    OpBuilder builder(func.getContext());
+
+    int64_t slot = 0;
+    int64_t singleTileBytes = 0;
+    int64_t loadCount = 0;
+
+    func.walk([&](Operation *op) {
+      if (auto ld = dyn_cast<TLoadOp>(op)) {
+        int64_t tm = ld.getTileM().value_or(64);
+        int64_t tn = ld.getTileN().value_or(64);
+        auto resTy = cast<TileType>(ld.getResult().getType());
+        int64_t elemBytes =
+            std::max<int64_t>(1, resTy.getElementType().getIntOrFloatBitWidth() / 8);
+        singleTileBytes += std::min(tm, resTy.getRows()) *
+                           std::min(tn, resTy.getCols()) * elemBytes;
+        ld.setPingPongAttr(builder.getBoolAttr(true));
+        ld.setBufferSlotAttr(builder.getI64IntegerAttr(slot % 2));
+        ld.setPipelineStageAttr(
+            builder.getStringAttr((slot % 2 == 0) ? "steady_ping" : "steady_pong"));
+        slot++;
+        loadCount++;
+      } else if (auto st = dyn_cast<TStoreOp>(op)) {
+        st.setPingPongAttr(builder.getBoolAttr(true));
+        st.setBufferSlotAttr(builder.getI64IntegerAttr(0));
+        st.setPipelineStageAttr(builder.getStringAttr("epilogue"));
+      }
+    });
+
+    // Double buffer uses 2x the input tile buffers to overlap DMA load & compute
+    int64_t doubleTileBytes = singleTileBytes * 2;
+    func->setAttr("pypto.single_buf_bytes",
+                  builder.getI64IntegerAttr(singleTileBytes));
+    func->setAttr("pypto.double_buf_bytes",
+                  builder.getI64IntegerAttr(doubleTileBytes));
+
+    llvm::errs() << "[pypto-double-buffer] @" << func.getName()
+                 << ": annotated " << loadCount
+                 << " tload(s), single_buf=" << (singleTileBytes / 1024.0)
+                 << " KiB, ping_pong_2x=" << (doubleTileBytes / 1024.0)
+                 << " KiB\n";
+  }
+};
+
+} // namespace
+
+namespace mlir::pypto {
+std::unique_ptr<Pass> createDoubleBufferPass() {
+  return std::make_unique<DoubleBufferPass>();
+}
+void registerDoubleBufferPass() { PassRegistration<DoubleBufferPass>(); }
+} // namespace mlir::pypto
+```
+
+---
+
+## `lib/PyPTO/PyPTODialect.cpp` [#lib-pypto-pyptodialect-cpp]
+
+GitHub 原文件：[`labs/02-mini-pypto/lib/PyPTO/PyPTODialect.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/lib/PyPTO/PyPTODialect.cpp)
+
+```cpp
+#include "PyPTO/PyPTODialect.h"
+
+#include "mlir/IR/Builders.h"
+#include "mlir/IR/DialectImplementation.h"
+#include "llvm/ADT/TypeSwitch.h"
+
+using namespace mlir;
+using namespace mlir::pypto;
+
+#include "PyPTO/PyPTODialect.cpp.inc"
+
+#define GET_TYPEDEF_CLASSES
+#include "PyPTO/PyPTOTypes.cpp.inc"
+
+#define GET_OP_CLASSES
+#include "PyPTO/PyPTOOps.cpp.inc"
+
+void PyPTODialect::initialize() {
+  addTypes<
+#define GET_TYPEDEF_LIST
+#include "PyPTO/PyPTOTypes.cpp.inc"
+      >();
+  addOperations<
+#define GET_OP_LIST
+#include "PyPTO/PyPTOOps.cpp.inc"
+      >();
+}
+
+// Custom syntax: !pypto.tile<256x256xf32, "ub">
+Type TileType::parse(AsmParser &parser) {
+  if (parser.parseLess())
+    return Type();
+
+  SmallVector<int64_t, 2> dims;
+  Type elemType;
+  if (parser.parseDimensionList(dims, /*allowDynamic=*/false) ||
+      parser.parseType(elemType))
+    return Type();
+  if (dims.size() != 2) {
+    parser.emitError(parser.getCurrentLocation(),
+                     "pypto.tile expects a 2D shape (rows x cols)");
+    return Type();
+  }
+
+  std::string space;
+  if (parser.parseComma() || parser.parseKeywordOrString(&space) ||
+      parser.parseGreater())
+    return Type();
+
+  if (space != "gm" && space != "l1" && space != "ub") {
+    parser.emitError(parser.getCurrentLocation(),
+                     "pypto.tile space must be 'gm', 'l1', or 'ub'");
+    return Type();
+  }
+
+  return TileType::get(parser.getContext(), dims[0], dims[1], elemType, space);
+}
+
+void TileType::print(AsmPrinter &printer) const {
+  printer << "<" << getRows() << "x" << getCols() << "x" << getElementType()
+          << ", \"" << getSpace() << "\">";
+}
+```
+
+---
+
+## `lib/PyPTO/TileFusionPass.cpp` [#lib-pypto-tilefusionpass-cpp]
+
+GitHub 原文件：[`labs/02-mini-pypto/lib/PyPTO/TileFusionPass.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/lib/PyPTO/TileFusionPass.cpp)
+
+```cpp
+#include "PyPTO/PyPTODialect.h"
+
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+using namespace mlir::pypto;
+
+namespace {
+
+int64_t memrefBytes(MemRefType ty) {
+  if (!ty || !ty.hasStaticShape())
+    return 0;
+  int64_t elems = ty.getNumElements();
+  int64_t elemBytes = std::max<int64_t>(1, ty.getElementTypeBitWidth() / 8);
+  return elems * elemBytes;
+}
+
+/// 核心优化 Pass 1：Tile 算子融合（消除 GM 中间往返）
+/// 查找模式：
+///   %tmp = memref.alloc() : memref<MxNxf32>
+///   pypto.tstore %tile, %tmp
+///   %next = pypto.tload %tmp
+/// 直接 RAUW 把 %next 替换成片上的 %tile，并删除 tload / tstore / alloc！
+struct TileFusionPass
+    : public PassWrapper<TileFusionPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(TileFusionPass)
+
+  StringRef getArgument() const final { return "pypto-fusion"; }
+  StringRef getDescription() const final {
+    return "Fuse producer-consumer tile ops by eliminating intermediate GM round-trips";
+  }
+
+  void runOnOperation() override {
+    func::FuncOp func = getOperation();
+    int64_t fusedPairs = 0;
+    int64_t savedBytes = 0;
+
+    // 反复扫描直到不动点（处理连续多层融合：matmul -> add -> relu）
+    bool changed = true;
+    while (changed) {
+      changed = false;
+      SmallVector<TLoadOp> loads;
+      func.walk([&](TLoadOp op) { loads.push_back(op); });
+
+      for (TLoadOp load : loads) {
+        if (!load || !load->getBlock())
+          continue;
+        auto alloc = load.getSrc().getDefiningOp<memref::AllocOp>();
+        if (!alloc)
+          continue;
+
+        // 找到向同一个临时 %alloc 写入的唯一 tstore
+        TStoreOp matchingStore;
+        int storeCount = 0;
+        for (Operation *user : alloc->getUsers()) {
+          if (auto st = dyn_cast<TStoreOp>(user)) {
+            matchingStore = st;
+            storeCount++;
+          }
+        }
+        if (storeCount != 1 || !matchingStore)
+          continue;
+
+        // 确保没有其他读取/逃逸使用（仅剩这一对 store + load）
+        int64_t userCount = 0;
+        for (Operation *u : alloc->getUsers()) {
+          (void)u;
+          userCount++;
+        }
+        if (userCount != 2)
+          continue;
+
+        Value producedTile = matchingStore.getSrc();
+        // RAUW：直接把下游消费 %next 的地方接到片上 %tile
+        load.getResult().replaceAllUsesWith(producedTile);
+
+        auto memTy = cast<MemRefType>(alloc.getType());
+        savedBytes += memrefBytes(memTy) * 2; // 1 write + 1 read saved
+        fusedPairs++;
+
+        load.erase();
+        matchingStore.erase();
+        alloc.erase();
+        changed = true;
+        break;
+      }
+    }
+
+    OpBuilder builder(func.getContext());
+    func->setAttr("pypto.fused_pairs", builder.getI64IntegerAttr(fusedPairs));
+    func->setAttr("pypto.saved_gm_bytes", builder.getI64IntegerAttr(savedBytes));
+
+    llvm::errs() << "[pypto-fusion] @" << func.getName()
+                 << ": eliminated " << fusedPairs
+                 << " GM round-trip(s), saved " << (savedBytes / 1024.0)
+                 << " KiB of GM traffic\n";
+  }
+};
+
+} // namespace
+
+namespace mlir::pypto {
+std::unique_ptr<Pass> createTileFusionPass() {
+  return std::make_unique<TileFusionPass>();
+}
+void registerTileFusionPass() { PassRegistration<TileFusionPass>(); }
+} // namespace mlir::pypto
+```
+
+---
+
+## `runtime/bench_and_verify.py` [#runtime-bench-and-verify-py]
+
+GitHub 原文件：[`labs/02-mini-pypto/runtime/bench_and_verify.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/runtime/bench_and_verify.py)
+
+```python
+"""对比 lib_unfused.so 与 lib_pypto_fused.so 的数值精度、真实 CPU 耗时与访存模型指标。"""
+from __future__ import annotations
+import argparse
+import ctypes
+import time
+from pathlib import Path
+import numpy as np
+
+
+class MemRef2DF32(ctypes.Structure):
+    _fields_ = [
+        ("allocated", ctypes.POINTER(ctypes.c_float)),
+        ("aligned", ctypes.POINTER(ctypes.c_float)),
+        ("offset", ctypes.c_int64),
+        ("sizes", ctypes.c_int64 * 2),
+        ("strides", ctypes.c_int64 * 2),
+    ]
+
+
+def to_memref(arr: np.ndarray) -> MemRef2DF32:
+    assert arr.dtype == np.float32 and arr.ndim == 2 and arr.flags["C_CONTIGUOUS"]
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    r, c = arr.shape
+    return MemRef2DF32(ptr, ptr, 0, (ctypes.c_int64 * 2)(r, c), (ctypes.c_int64 * 2)(c, 1))
+
+
+def load_fn(so_path: Path):
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib._mlir_ciface_linear_relu
+    p = ctypes.POINTER(MemRef2DF32)
+    fn.argtypes = [p, p, p, p]
+    fn.restype = None
+    return fn
+
+
+def bench(fn, a_m, b_m, bias_m, out_m, warmup: int = 3, iters: int = 15) -> float:
+    for _ in range(warmup):
+        fn(ctypes.byref(a_m), ctypes.byref(b_m), ctypes.byref(bias_m), ctypes.byref(out_m))
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn(ctypes.byref(a_m), ctypes.byref(b_m), ctypes.byref(bias_m), ctypes.byref(out_m))
+    t1 = time.perf_counter()
+    return (t1 - t0) * 1000.0 / iters
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--unfused-so", type=Path, required=True)
+    parser.add_argument("--fused-so", type=Path, required=True)
+    parser.add_argument("--iters", type=int, default=15)
+    args = parser.parse_args()
+
+    rng = np.random.default_rng(42)
+    A = np.ascontiguousarray(rng.standard_normal((256, 256), dtype=np.float32))
+    B = np.ascontiguousarray(rng.standard_normal((256, 256), dtype=np.float32))
+    Bias = np.ascontiguousarray(rng.standard_normal((1, 256), dtype=np.float32))
+    out_unfused = np.zeros((256, 256), dtype=np.float32)
+    out_fused = np.zeros((256, 256), dtype=np.float32)
+
+    golden = np.maximum(A @ B + Bias, 0.0).astype(np.float32)
+
+    a_m, b_m, bias_m = to_memref(A), to_memref(B), to_memref(Bias)
+    ou_m, of_m = to_memref(out_unfused), to_memref(out_fused)
+
+    fn_unfused = load_fn(args.unfused_so)
+    fn_fused = load_fn(args.fused_so)
+
+    ms_unfused = bench(fn_unfused, a_m, b_m, bias_m, ou_m, iters=args.iters)
+    ms_fused = bench(fn_fused, a_m, b_m, bias_m, of_m, iters=args.iters)
+
+    err_unfused = float(np.max(np.abs(out_unfused - golden)))
+    err_fused = float(np.max(np.abs(out_fused - golden)))
+    speedup = ms_unfused / ms_fused if ms_fused > 0 else 0.0
+
+    # 理论 GM 访存（基于 Pass 消除 2 组 256x256 f32 中间矩阵的读写）
+    mat_bytes = 256 * 256 * 4  # 256 KiB
+    bias_bytes = 256 * 4       # 1 KiB
+    gm_unfused = mat_bytes * 7 + bias_bytes   # A,B,Out + tmp_mm(W+R) + tmp_add(W+R)
+    gm_fused = mat_bytes * 3 + bias_bytes     # A,B,Out only
+    flops = 2 * 256 * 256 * 256 + 2 * 256 * 256
+
+    print("=== mini-pypto 端到端精度与性能对比 (256x256 f32, tile=64x64) ===")
+    print(f"  [Unfused] max_abs_err = {err_unfused:.3e} | avg = {ms_unfused:.3f} ms | GM = {gm_unfused/1024:.0f} KiB | AI = {flops/gm_unfused:.2f} FLOPs/B")
+    print(f"  [Fused]   max_abs_err = {err_fused:.3e} | avg = {ms_fused:.3f} ms | GM = {gm_fused/1024:.0f} KiB | AI = {flops/gm_fused:.2f} FLOPs/B")
+    print(f"  GM 流量降幅 : {(1 - gm_fused / gm_unfused) * 100:.1f}% ({gm_unfused/1024:.0f} KiB -> {gm_fused/1024:.0f} KiB)")
+    print(f"  CPU 实测加速比: {speedup:.2f}x  (iters={args.iters}, clang++-19 -O2)")
+
+    if err_unfused >= 1e-4 or err_fused >= 1e-4:
+        print("  Result: FAIL")
+        raise SystemExit(1)
+    print("  Result: PASS")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `tools/mini-pypto-opt.cpp` [#tools-mini-pypto-opt-cpp]
+
+GitHub 原文件：[`labs/02-mini-pypto/tools/mini-pypto-opt.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/02-mini-pypto/tools/mini-pypto-opt.cpp)
+
+```cpp
+#include "PyPTO/PyPTODialect.h"
+#include "PyPTO/PyPTOPasses.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/Tools/mlir-opt/MlirOptMain.h"
+#include "mlir/Transforms/Passes.h"
+
+namespace mlir::pypto {
+void registerTileFusionPass();
+void registerCoreSchedulePass();
+void registerDoubleBufferPass();
+void registerConvertPyPTOToStandardPass();
+
+void registerPyPTOPasses() {
+  registerTileFusionPass();
+  registerCoreSchedulePass();
+  registerDoubleBufferPass();
+  registerConvertPyPTOToStandardPass();
+}
+} // namespace mlir::pypto
+
+int main(int argc, char **argv) {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::pypto::PyPTODialect, mlir::func::FuncDialect,
+                  mlir::arith::ArithDialect, mlir::memref::MemRefDialect,
+                  mlir::scf::SCFDialect>();
+
+  mlir::pypto::registerPyPTOPasses();
+  mlir::registerCanonicalizerPass();
+
+  return mlir::asMainReturnCode(
+      mlir::MlirOptMain(argc, argv, "Mini PyPTO Optimizer & Lowering Driver\n",
+                        registry));
+}
+```

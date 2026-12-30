@@ -8,6 +8,7 @@
     "02-ptq-calibration",
     "03-int8-gemm-in-mlir",
     "04-lowering-and-abi",
-    "05-accuracy-and-perf-report"
+    "05-accuracy-and-perf-report",
+    "examples"
   ]
 }

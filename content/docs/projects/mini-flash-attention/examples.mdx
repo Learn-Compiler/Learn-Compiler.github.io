@@ -1,0 +1,400 @@
+---
+title: "完整源码实验室（3 份文件）"
+description: "mini-flash-attention 全套可运行源码在线浏览与一键复制，均来自 labs/03-mini-flash-attention/ 实测版本。"
+---
+
+> 以下全部 **3 份**源码均由 `labs/03-mini-flash-attention/` 实测目录原文同步生成，可直接在线复制或对照章节阅读。
+> GitHub 目录：[Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/03-mini-flash-attention](https://github.com/Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/03-mini-flash-attention)
+
+## 文件索引
+
+| 文件路径 | 语言 | 行数 |
+| --- | --- | --- |
+| [`Makefile`](#makefile) | `makefile` | 40 |
+| [`attention_mlir.py`](#attention-mlir-py) | `python` | 214 |
+| [`bench_and_verify.py`](#bench-and-verify-py) | `python` | 95 |
+
+---
+
+## 一键运行命令
+
+```bash
+cd labs/03-mini-flash-attention
+make run
+```
+
+---
+
+## `Makefile` [#makefile]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/Makefile`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/Makefile)
+
+```makefile
+# Learn-Compiler Lab 03: mini-flash-attention (Online Softmax & Tiled FlashAttention in MLIR 19)
+ART := artifacts
+PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
+
+LOWER_FLAGS := \
+  --convert-math-to-libm \
+  --convert-scf-to-cf \
+  --expand-strided-metadata \
+  --lower-affine \
+  --finalize-memref-to-llvm \
+  --convert-arith-to-llvm \
+  --convert-func-to-llvm \
+  --convert-cf-to-llvm \
+  --reconcile-unrealized-casts
+
+.PHONY: all emit compile bench run clean
+
+all: run
+
+emit:
+	python3 -B attention_mlir.py --out-dir $(ART)
+
+compile:
+	mlir-opt-19 $(ART)/01_naive_attention.mlir $(LOWER_FLAGS) > $(ART)/naive_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/naive_llvm.mlir -o $(ART)/naive.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/naive.ll -lm -o $(ART)/lib_naive_attn.so
+
+	mlir-opt-19 $(ART)/02_flash_attention.mlir $(LOWER_FLAGS) > $(ART)/flash_llvm.mlir
+	mlir-translate-19 --mlir-to-llvmir $(ART)/flash_llvm.mlir -o $(ART)/flash.ll
+	clang++-19 -O2 -shared -fPIC $(ART)/flash.ll -lm -o $(ART)/lib_flash_attn.so
+
+bench:
+	$(PY) bench_and_verify.py \
+	  --naive-so $(ART)/lib_naive_attn.so \
+	  --flash-so $(ART)/lib_flash_attn.so
+
+run: emit compile bench
+
+clean:
+	rm -rf $(ART)
+```
+
+---
+
+## `attention_mlir.py` [#attention-mlir-py]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/attention_mlir.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/attention_mlir.py)
+
+```python
+"""生成两份真实 MLIR 19 文件：Naive Attention (O(S^2)) vs Tiled FlashAttention (Online Softmax)."""
+from __future__ import annotations
+import argparse
+import math
+from pathlib import Path
+
+SEQ = 256
+DIM = 64
+BR = 32
+BC = 32
+SCALE = 1.0 / math.sqrt(DIM)  # 0.125
+
+
+def gen_naive_attention() -> str:
+    return f"""// Naive Attention: materializes full {SEQ}x{SEQ} scores & probs buffers (512 KiB intermediate!)
+module {{
+  func.func @naive_attention(%Q: memref<{SEQ}x{DIM}xf32>, %K: memref<{SEQ}x{DIM}xf32>, %V: memref<{SEQ}x{DIM}xf32>, %O: memref<{SEQ}x{DIM}xf32>) attributes {{llvm.emit_c_interface}} {{
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cS = arith.constant {SEQ} : index
+    %cD = arith.constant {DIM} : index
+    %zero = arith.constant 0.0 : f32
+    %neg_inf = arith.constant -3.40282347e+38 : f32
+    %scale = arith.constant {SCALE:.8f} : f32
+
+    // O(S^2) 中间矩阵：scores (256 KiB) + probs (256 KiB) = 512 KiB
+    %scores = memref.alloc() : memref<{SEQ}x{SEQ}xf32>
+    %probs = memref.alloc() : memref<{SEQ}x{SEQ}xf32>
+
+    // 1) scores = (Q @ K^T) * scale
+    scf.for %i = %c0 to %cS step %c1 {{
+      scf.for %j = %c0 to %cS step %c1 {{
+        %acc = scf.for %d = %c0 to %cD step %c1 iter_args(%sum = %zero) -> (f32) {{
+          %qv = memref.load %Q[%i, %d] : memref<{SEQ}x{DIM}xf32>
+          %kv = memref.load %K[%j, %d] : memref<{SEQ}x{DIM}xf32>
+          %p = arith.mulf %qv, %kv : f32
+          %ns = arith.addf %sum, %p : f32
+          scf.yield %ns : f32
+        }}
+        %scaled = arith.mulf %acc, %scale : f32
+        memref.store %scaled, %scores[%i, %j] : memref<{SEQ}x{SEQ}xf32>
+      }}
+    }}
+
+    // 2) Safe Softmax (2 passes over scores row)
+    scf.for %i = %c0 to %cS step %c1 {{
+      %row_max = scf.for %j = %c0 to %cS step %c1 iter_args(%m = %neg_inf) -> (f32) {{
+        %sv = memref.load %scores[%i, %j] : memref<{SEQ}x{SEQ}xf32>
+        %nm = arith.maximumf %m, %sv : f32
+        scf.yield %nm : f32
+      }}
+      %row_sum = scf.for %j = %c0 to %cS step %c1 iter_args(%s = %zero) -> (f32) {{
+        %sv = memref.load %scores[%i, %j] : memref<{SEQ}x{SEQ}xf32>
+        %diff = arith.subf %sv, %row_max : f32
+        %e = math.exp %diff : f32
+        memref.store %e, %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
+        %ns = arith.addf %s, %e : f32
+        scf.yield %ns : f32
+      }}
+      scf.for %j = %c0 to %cS step %c1 {{
+        %e = memref.load %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
+        %p = arith.divf %e, %row_sum : f32
+        memref.store %p, %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
+      }}
+    }}
+
+    // 3) O = probs @ V
+    scf.for %i = %c0 to %cS step %c1 {{
+      scf.for %d = %c0 to %cD step %c1 {{
+        %acc = scf.for %j = %c0 to %cS step %c1 iter_args(%sum = %zero) -> (f32) {{
+          %pv = memref.load %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
+          %vv = memref.load %V[%j, %d] : memref<{SEQ}x{DIM}xf32>
+          %p = arith.mulf %pv, %vv : f32
+          %ns = arith.addf %sum, %p : f32
+          scf.yield %ns : f32
+        }}
+        memref.store %acc, %O[%i, %d] : memref<{SEQ}x{DIM}xf32>
+      }}
+    }}
+
+    memref.dealloc %scores : memref<{SEQ}x{SEQ}xf32>
+    memref.dealloc %probs : memref<{SEQ}x{SEQ}xf32>
+    return
+  }}
+}}
+"""
+
+
+def gen_flash_attention() -> str:
+    return f"""// FlashAttention (Online Softmax): zero SxS global matrix! Only {BR}x{BC} (4 KiB) score tile!
+module {{
+  func.func @flash_attention(%Q: memref<{SEQ}x{DIM}xf32>, %K: memref<{SEQ}x{DIM}xf32>, %V: memref<{SEQ}x{DIM}xf32>, %O: memref<{SEQ}x{DIM}xf32>) attributes {{llvm.emit_c_interface}} {{
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %cS = arith.constant {SEQ} : index
+    %cD = arith.constant {DIM} : index
+    %cBr = arith.constant {BR} : index
+    %cBc = arith.constant {BC} : index
+    %zero = arith.constant 0.0 : f32
+    %neg_inf = arith.constant -3.40282347e+38 : f32
+    %scale = arith.constant {SCALE:.8f} : f32
+
+    // O(Br * Bc) 片上暂存：4 KiB 分数块 + 128B m_i + 128B l_i + 8 KiB O_tile = 12.25 KiB
+    %s_tile = memref.alloca() : memref<{BR}x{BC}xf32>
+    %m_i = memref.alloca() : memref<{BR}xf32>
+    %l_i = memref.alloca() : memref<{BR}xf32>
+    %o_tile = memref.alloca() : memref<{BR}x{DIM}xf32>
+
+    scf.for %i0 = %c0 to %cS step %cBr {{
+      // 初始化 Online Softmax 状态 (m_i = -inf, l_i = 0, o_tile = 0)
+      scf.for %r = %c0 to %cBr step %c1 {{
+        memref.store %neg_inf, %m_i[%r] : memref<{BR}xf32>
+        memref.store %zero, %l_i[%r] : memref<{BR}xf32>
+        scf.for %d = %c0 to %cD step %c1 {{
+          memref.store %zero, %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
+        }}
+      }}
+
+      // 流式遍历 K/V 块（j0 = 0, 32, 64, ..., 224）
+      scf.for %j0 = %c0 to %cS step %cBc {{
+        // 1) AIC-like: 计算当前 Br x Bc 分数块 S_ij = (Q_i @ K_j^T) * scale
+        scf.for %r = %c0 to %cBr step %c1 {{
+          %gi = arith.addi %i0, %r : index
+          scf.for %c = %c0 to %cBc step %c1 {{
+            %gj = arith.addi %j0, %c : index
+            %acc = scf.for %d = %c0 to %cD step %c1 iter_args(%sum = %zero) -> (f32) {{
+              %qv = memref.load %Q[%gi, %d] : memref<{SEQ}x{DIM}xf32>
+              %kv = memref.load %K[%gj, %d] : memref<{SEQ}x{DIM}xf32>
+              %p = arith.mulf %qv, %kv : f32
+              %ns = arith.addf %sum, %p : f32
+              scf.yield %ns : f32
+            }}
+            %sc = arith.mulf %acc, %scale : f32
+            memref.store %sc, %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
+          }}
+        }}
+
+        // 2) AIV-like: Online Softmax 更新 m_new, alpha, l_new 并重标定 O_tile
+        scf.for %r = %c0 to %cBr step %c1 {{
+          %m_old = memref.load %m_i[%r] : memref<{BR}xf32>
+          %l_old = memref.load %l_i[%r] : memref<{BR}xf32>
+
+          %m_new = scf.for %c = %c0 to %cBc step %c1 iter_args(%m = %m_old) -> (f32) {{
+            %sv = memref.load %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
+            %nm = arith.maximumf %m, %sv : f32
+            scf.yield %nm : f32
+          }}
+
+          %m_diff = arith.subf %m_old, %m_new : f32
+          %alpha = math.exp %m_diff : f32
+
+          %l_ij = scf.for %c = %c0 to %cBc step %c1 iter_args(%s = %zero) -> (f32) {{
+            %sv = memref.load %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
+            %d_val = arith.subf %sv, %m_new : f32
+            %p = math.exp %d_val : f32
+            memref.store %p, %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
+            %ns = arith.addf %s, %p : f32
+            scf.yield %ns : f32
+          }}
+
+          %l_scaled = arith.mulf %l_old, %alpha : f32
+          %l_new = arith.addf %l_scaled, %l_ij : f32
+          memref.store %m_new, %m_i[%r] : memref<{BR}xf32>
+          memref.store %l_new, %l_i[%r] : memref<{BR}xf32>
+
+          // 重标定旧输出 O_i = O_i * alpha + P_ij @ V_j
+          scf.for %d = %c0 to %cD step %c1 {{
+            %o_old = memref.load %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
+            %o_rescaled = arith.mulf %o_old, %alpha : f32
+            %o_new = scf.for %c = %c0 to %cBc step %c1 iter_args(%acc = %o_rescaled) -> (f32) {{
+              %gj = arith.addi %j0, %c : index
+              %pv = memref.load %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
+              %vv = memref.load %V[%gj, %d] : memref<{SEQ}x{DIM}xf32>
+              %prod = arith.mulf %pv, %vv : f32
+              %na = arith.addf %acc, %prod : f32
+              scf.yield %na : f32
+            }}
+            memref.store %o_new, %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
+          }}
+        }}
+      }}
+
+      // 3) 仅在所有 K/V 块流完后归一化一次并写回 GM Out
+      scf.for %r = %c0 to %cBr step %c1 {{
+        %gi = arith.addi %i0, %r : index
+        %denom = memref.load %l_i[%r] : memref<{BR}xf32>
+        scf.for %d = %c0 to %cD step %c1 {{
+          %ov = memref.load %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
+          %norm = arith.divf %ov, %denom : f32
+          memref.store %norm, %O[%gi, %d] : memref<{SEQ}x{DIM}xf32>
+        }}
+      }}
+    }}
+
+    return
+  }}
+}}
+"""
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--out-dir", type=Path, required=True)
+    args = parser.parse_args()
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    p1 = args.out_dir / "01_naive_attention.mlir"
+    p2 = args.out_dir / "02_flash_attention.mlir"
+    p1.write_text(gen_naive_attention(), encoding="utf-8")
+    p2.write_text(gen_flash_attention(), encoding="utf-8")
+    print(f"[attention_mlir] wrote {p1.name} ({len(p1.read_text().splitlines())} lines), {p2.name} ({len(p2.read_text().splitlines())} lines)")
+
+
+if __name__ == "__main__":
+    main()
+```
+
+---
+
+## `bench_and_verify.py` [#bench-and-verify-py]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/bench_and_verify.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/bench_and_verify.py)
+
+```python
+"""对比 Naive Attention 与 FlashAttention (MLIR 原生 .so) 与 PyTorch SDPA 的精度、内存与耗时。"""
+from __future__ import annotations
+import argparse
+import ctypes
+import time
+from pathlib import Path
+import numpy as np
+import torch
+import torch.nn.functional as F
+
+
+class MemRef2DF32(ctypes.Structure):
+    _fields_ = [
+        ("allocated", ctypes.POINTER(ctypes.c_float)),
+        ("aligned", ctypes.POINTER(ctypes.c_float)),
+        ("offset", ctypes.c_int64),
+        ("sizes", ctypes.c_int64 * 2),
+        ("strides", ctypes.c_int64 * 2),
+    ]
+
+
+def to_memref(arr: np.ndarray) -> MemRef2DF32:
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    return MemRef2DF32(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
+
+
+def load_fn(so_path: Path, symbol: str):
+    lib = ctypes.CDLL(str(so_path))
+    fn = getattr(lib, symbol)
+    p = ctypes.POINTER(MemRef2DF32)
+    fn.argtypes = [p, p, p, p]
+    fn.restype = None
+    return fn
+
+
+def bench(fn, qm, km, vm, om, warmup: int = 3, iters: int = 15) -> float:
+    for _ in range(warmup):
+        fn(ctypes.byref(qm), ctypes.byref(km), ctypes.byref(vm), ctypes.byref(om))
+    t0 = time.perf_counter()
+    for _ in range(iters):
+        fn(ctypes.byref(qm), ctypes.byref(km), ctypes.byref(vm), ctypes.byref(om))
+    t1 = time.perf_counter()
+    return (t1 - t0) * 1000.0 / iters
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--naive-so", type=Path, required=True)
+    parser.add_argument("--flash-so", type=Path, required=True)
+    args = parser.parse_args()
+
+    rng = np.random.default_rng(7)
+    S, D, Br, Bc = 256, 64, 32, 32
+    Q = np.ascontiguousarray(rng.standard_normal((S, D), dtype=np.float32))
+    K = np.ascontiguousarray(rng.standard_normal((S, D), dtype=np.float32))
+    V = np.ascontiguousarray(rng.standard_normal((S, D), dtype=np.float32))
+    O_naive = np.zeros((S, D), dtype=np.float32)
+    O_flash = np.zeros((S, D), dtype=np.float32)
+
+    with torch.no_grad():
+        golden = F.scaled_dot_product_attention(
+            torch.from_numpy(Q).unsqueeze(0).unsqueeze(0),
+            torch.from_numpy(K).unsqueeze(0).unsqueeze(0),
+            torch.from_numpy(V).unsqueeze(0).unsqueeze(0),
+        ).squeeze(0).squeeze(0).numpy().astype(np.float32)
+
+    qm, km, vm = to_memref(Q), to_memref(K), to_memref(V)
+    fn_naive = load_fn(args.naive_so, "_mlir_ciface_naive_attention")
+    fn_flash = load_fn(args.flash_so, "_mlir_ciface_flash_attention")
+
+    t_naive = bench(fn_naive, qm, km, vm, to_memref(O_naive))
+    t_flash = bench(fn_flash, qm, km, vm, to_memref(O_flash))
+
+    err_naive = float(np.max(np.abs(O_naive - golden)))
+    err_flash = float(np.max(np.abs(O_flash - golden)))
+    err_nf = float(np.max(np.abs(O_naive - O_flash)))
+
+    naive_buf_kib = (2 * S * S * 4) / 1024.0                # scores + probs
+    flash_buf_kib = ((Br * Bc + 2 * Br + Br * D) * 4) / 1024.0  # s_tile + m_i + l_i + o_tile
+
+    print(f"=== Attention 精度、中间内存与耗时对比 (S={S}, D={D}, Br={Br}, Bc={Bc}) ===")
+    print(f"  [Naive] max_abs_err = {err_naive:.3e} | intermediate = {naive_buf_kib:.2f} KiB | avg = {t_naive:.3f} ms")
+    print(f"  [Flash] max_abs_err = {err_flash:.3e} | intermediate = {flash_buf_kib:.2f} KiB | avg = {t_flash:.3f} ms")
+    print(f"  |Naive - Flash|     = {err_nf:.3e}")
+    print(f"  中间缓冲压缩比       : {naive_buf_kib / flash_buf_kib:.1f}x ({naive_buf_kib:.0f} KiB -> {flash_buf_kib:.2f} KiB)")
+    print(f"  分数块(S vs s_tile) : {(S*S)/(Br*Bc):.0f}x (256 KiB -> 4 KiB)")
+    print(f"  CPU 耗时比          : {t_naive / t_flash:.2f}x")
+    if err_naive >= 1e-4 or err_flash >= 1e-4:
+        print("  Result: FAIL")
+        raise SystemExit(1)
+    print("  Result: PASS")
+
+
+if __name__ == "__main__":
+    main()
+```

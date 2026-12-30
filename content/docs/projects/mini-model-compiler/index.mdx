@@ -3,6 +3,9 @@ title: "MLIR 端到端模型编译器实战总览"
 description: "从零手写 mini-modelc：编译真实 ONNX 与 PyTorch 模型为原生动态库并与官方推理框架精度对拍。"
 ---
 
+> **💻 完整源码实验室**：点击 **[在线查看并复制全部 12 份可运行源码](/docs/projects/mini-model-compiler/examples)**（同步自仓库 `labs/01-mini-model-compiler/`）。
+
+
 > **前置知识**：建议先过一遍基础必修 [MLIR × C++ 基础教程（L0 ~ L5）](/docs/foundations/mlir-cpp)，理解 `Operation`、`OperationPass`、`walk()`、`tensor` 与 Progressive Lowering 等核心概念。  
 > **实测环境**：Ubuntu WSL · **LLVM/MLIR 19.1.7**（`/usr/lib/llvm-19`）· Python 3.10 + CPU 版 `torch` / `onnx` / `onnxruntime` / `numpy`。  
 > **完整源码**：仓库 `labs/01-mini-model-compiler/`，包含导出脚本、双前端、自定义 C++ MLIR Pass、渐进式降级驱动与 Python / C++ 双调用验证器。

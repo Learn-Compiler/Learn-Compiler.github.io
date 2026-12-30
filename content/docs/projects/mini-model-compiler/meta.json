@@ -10,6 +10,7 @@
     "04-custom-pass-and-lowering",
     "05-bufferization-and-loops",
     "06-llvm-codegen-and-memref-abi",
-    "07-verify-and-next-steps"
+    "07-verify-and-next-steps",
+    "examples"
   ]
 }

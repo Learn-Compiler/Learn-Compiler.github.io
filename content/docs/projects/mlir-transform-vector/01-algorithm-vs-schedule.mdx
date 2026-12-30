@@ -1,0 +1,27 @@
+---
+title: "01 算法与调度解耦：Transform 哲学"
+description: "对比手写 C++ Pass 与 MLIR Transform Dialect，理解 Halide / TVM 思想在 MLIR 中的落地。"
+---
+
+## 1. 一句话目标 & 解决什么痛点
+
+在前面 `mini-pypto` 中，每想改一次分块或循环顺序，就要**改 C++ 代码 → 重编 `mini-pypto-opt`**。  
+**MLIR Transform Dialect** 把 **“算什么（Payload IR）”** 和 **“怎么调度（Transform IR）”** 彻底分开——调优专家只需改几行声明式 `.mlir` 剧本！
+
+## 2. 核心架构图
+
+<TransformScheduleDiagram />
+
+## 3. 动手练习
+
+1. 如果同一份 `matmul` 要分别跑在 L1d 为 `32 KiB` 的 x86 CPU 和 L1d 为 `256 KiB` 的服务器上，使用 Transform Dialect 需要改动 Payload IR 吗？
+2. 为什么我们在 `Transform` 脚本里经常搭配 `--test-transform-dialect-erase-schedule`？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：**完全不需要**！Payload IR（`linalg.matmul`）保持不变，只需为两种硬件各准备一份不同的调度剧本（改 `tile_sizes` 参数即可）。
+- **练习 2**：Transform 调度序列 `transform.named_sequence` 在 `--transform-interpreter` 执行完后就完成了历史使命；如果保留它直接送去 `mlir-translate-19`，会报错找不到 `transform` 方言。所以必须先用 `--test-transform-dialect-erase-schedule` 把调度脚手架干净擦除！
+
+</Accordion>
+</Accordions>

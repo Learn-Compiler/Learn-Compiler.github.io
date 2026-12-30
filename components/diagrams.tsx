@@ -878,3 +878,64 @@ export function OnlineSoftmaxStateDiagram() {
     </DiagramFrame>
   );
 }
+
+export function TransformScheduleDiagram() {
+  return (
+    <DiagramFrame title="MLIR Transform Dialect：算法 IR 与调度 IR 完全解耦（无需重编 C++ Pass）">
+      <svg viewBox="0 0 820 154" className="w-full min-w-[660px] h-auto" xmlns="http://www.w3.org/2000/svg">
+        <defs>
+          <marker id="lc-arr-tr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1 L 10 5 L 0 9 z" className="fill-fd-muted-foreground" />
+          </marker>
+        </defs>
+        <rect x={18} y={18} width={220} height={52} rx={10} className="fill-fd-secondary" stroke="#2563eb" strokeWidth={2} />
+        <text x={128} y={40} textAnchor="middle" fontSize={12} fontWeight={800} fill="#2563eb">Payload IR（算什么）</text>
+        <text x={128} y={58} textAnchor="middle" fontSize={10.5} className="fill-fd-muted-foreground">linalg.matmul (256×256)</text>
+
+        <rect x={18} y={84} width={220} height={52} rx={10} className="fill-fd-secondary" stroke="#ea580c" strokeWidth={2} />
+        <text x={128} y={106} textAnchor="middle" fontSize={12} fontWeight={800} fill="#ea580c">Transform IR（怎么跑）</text>
+        <text x={128} y={124} textAnchor="middle" fontSize={10.5} className="fill-fd-muted-foreground">tile [32,32,32] + interchange [0,2,1]</text>
+
+        <line x1={238} y1={44} x2={316} y2={70} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-tr)" />
+        <line x1={238} y1={110} x2={316} y2={84} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-tr)" />
+
+        <rect x={320} y={42} width={210} height={70} rx={12} className="fill-fd-secondary" stroke="#9333ea" strokeWidth={2} />
+        <text x={425} y={70} textAnchor="middle" fontSize={12} fontWeight={800} fill="#9333ea">--transform-interpreter</text>
+        <text x={425} y={92} textAnchor="middle" fontSize={10.5} className="fill-fd-muted-foreground">解释执行调度剧本</text>
+
+        <line x1={530} y1={77} x2={588} y2={77} className="stroke-fd-muted-foreground" strokeWidth={2} markerEnd="url(#lc-arr-tr)" />
+
+        <rect x={592} y={32} width={210} height={90} rx={12} className="fill-fd-secondary" stroke="#16a34a" strokeWidth={2} />
+        <text x={697} y={58} textAnchor="middle" fontSize={12} fontWeight={800} fill="#16a34a">32×32×32 分块 i-k-j</text>
+        <text x={697} y={80} textAnchor="middle" fontSize={11} className="fill-fd-foreground">8.865 ms → 1.141 ms</text>
+        <text x={697} y={102} textAnchor="middle" fontSize={12} fontWeight={800} fill="#16a34a">实测 7.77× 加速</text>
+      </svg>
+    </DiagramFrame>
+  );
+}
+
+export function VectorAvx2LaneDiagram() {
+  return (
+    <DiagramFrame title="AVX2 256-bit 向量寄存器（%ymm）：vector&lt;8xf32&gt; 一条 vfmadd231ps 同时算 8 个 float">
+      <svg viewBox="0 0 820 144" className="w-full min-w-[660px] h-auto" xmlns="http://www.w3.org/2000/svg">
+        <text x={16} y={24} fontSize={11} fontWeight={800} fill="#ea580c">a_vec = vector.broadcast A[i, k] → %ymm4</text>
+        {Array.from({ length: 8 }).map((_, i) => (
+          <g key={`a-${i}`}>
+            <rect x={16 + i * 98} y={32} width={92} height={26} rx={5} fill="#ffedd5" stroke="#ea580c" strokeWidth={1.4} />
+            <text x={62 + i * 98} y={49} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#9a3412" fontFamily="monospace">a</text>
+          </g>
+        ))}
+        <text x={16} y={78} fontSize={11} fontWeight={800} fill="#2563eb">b_vec = vector.load B[k, j..j+7] → memory</text>
+        {Array.from({ length: 8 }).map((_, i) => (
+          <g key={`b-${i}`}>
+            <rect x={16 + i * 98} y={86} width={92} height={26} rx={5} fill="#dbeafe" stroke="#2563eb" strokeWidth={1.4} />
+            <text x={62 + i * 98} y={103} textAnchor="middle" fontSize={10.5} fontWeight={700} fill="#1e40af" fontFamily="monospace">b[{i}]</text>
+          </g>
+        ))}
+        <text x={410} y={134} textAnchor="middle" fontSize={11.5} fontWeight={800} fill="#16a34a">
+          vfmadd231ps (%rdi), %ymm4, %ymm0  ⇒  C[i, j..j+7] += a × B[k, j..j+7]  (1 条指令 = 8 次乘 + 8 次加)
+        </text>
+      </svg>
+    </DiagramFrame>
+  );
+}

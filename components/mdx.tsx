@@ -15,6 +15,8 @@ import {
   PyPTODoubleBufferDiagram,
   FlashAttentionMemoryDiagram,
   OnlineSoftmaxStateDiagram,
+  TransformScheduleDiagram,
+  VectorAvx2LaneDiagram,
 } from './diagrams';
 import { SeriesCatalog } from './series-catalog';
 
@@ -37,6 +39,8 @@ export function getMDXComponents(components?: MDXComponents) {
     PyPTODoubleBufferDiagram,
     FlashAttentionMemoryDiagram,
     OnlineSoftmaxStateDiagram,
+    TransformScheduleDiagram,
+    VectorAvx2LaneDiagram,
     SeriesCatalog,
     ...components,
   } satisfies MDXComponents;

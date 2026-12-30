@@ -1,0 +1,34 @@
+---
+title: "05 三档复盘与迁移 RISC-V RVV"
+description: "回顾 1.00× → 7.77× → 10.67× 的真实优化曲线，并理解如何迁移到 RISC-V RVV 等向量后端。"
+---
+
+## 1. 完整实测复盘
+
+```text
+=== 三档 MatMul 编译优化实测对比 (256x256 f32, iters=20) ===
+  [Scalar (linalg->loops)            ]  8.865 ms |  1.00x | err=5.341e-05 | vfmadd= 0 | ymm_lines= 0
+  [Transform Tiled (32x32x32 i-k-j)  ]  1.141 ms |  7.77x | err=5.341e-05 | vfmadd= 0 | ymm_lines= 0
+  [Explicit Vector<8xf32> (AVX2+FMA) ]  0.831 ms | 10.67x | err=5.341e-05 | vfmadd= 8 | ymm_lines=26
+  Result: PASS
+```
+
+两条极其重要的工程结论：
+1. **分块 + 循环重排（Transform）拿下了最大一跳（`7.77×`）**：先治好“缓存不友好”的病，比盲目写 SIMD 更立竿见影；
+2. **显式 `vector` 方言再提速 `37%`（`1.141 → 0.831 ms`）**：直接解锁 256-bit `vfmadd231ps`（`ymm` 寄存器）。
+
+## 2. 如何迁移到 RISC-V RVV / ARM SVE？
+
+MLIR 的 `vector` 方言甚至支持**可扩展向量类型** `vector<[4]xf32>`（VLA）：只需在后端更换 target triple 与 `-mattr=+v`，上层的 `linalg` 和 `Transform` 调度框架几乎原封不动！
+
+## 3. 动手练习
+
+1. 想一想：如果把 `03_vector_avx2_matmul.mlir` 里的 `tile` 外循环改为 **`k0` 在 `j0` 外面**（当前已如此），为什么还要加 `vector.fma`？如果同时把 `C` 块的累加向量留在寄存器里跨 `k` 循环不每次 `vector.store`，预期还会变快吗？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：**会明显更快！** 当前 `03_vector_avx2_matmul.mlir` 内层每算完 1 次 `k` 就会执行一次 `vector.load %C` 和 `vector.store %C`（频繁读写栈/L1）。如果把 `j` 放进寄存器累加器（用 `scf.for ... iter_args(%c_vec = ...)` 把 `vector<8xf32>` 留在 `%ymm` 里跨整个 `k` 循环累加，循环结束后只 `store` 一次），还能再榨出可观的寄存器级加速（这就是经典的 **Register Blocking / Micro-kernel** 技巧！）。
+
+</Accordion>
+</Accordions>

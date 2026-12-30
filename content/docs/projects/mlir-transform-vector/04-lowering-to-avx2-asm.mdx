@@ -1,0 +1,41 @@
+---
+title: "04 降级到 AVX2 汇编实证"
+description: "通过 --convert-vector-to-llvm 与 -mavx2 -mfma，用 objdump 亲眼验收真实 vfmadd231ps 机器码。"
+---
+
+## 1. 编译命令
+
+```bash
+mlir-opt-19 03_vector_avx2_matmul.mlir   --convert-vector-to-llvm   --convert-scf-to-cf --expand-strided-metadata --lower-affine   --finalize-memref-to-llvm --convert-arith-to-llvm --convert-func-to-llvm   --convert-cf-to-llvm --reconcile-unrealized-casts > artifacts/vector_llvm.mlir
+
+mlir-translate-19 --mlir-to-llvmir artifacts/vector_llvm.mlir -o artifacts/vector.ll
+clang++-19 -O2 -mavx2 -mfma -shared -fPIC artifacts/vector.ll -o artifacts/lib_vector_avx2.so
+```
+
+## 2. 真实 `objdump -d` 汇编输出
+
+在本机 `Intel Core Ultra 7 251HX` 上，LLVM 甚至自动帮我们做了 **4 路循环展开（unroll 4×）**：
+
+```asm
+11d0:  vbroadcastss 0x0(%rbp,%rsi,4),%ymm4
+11d7:  vfmadd231ps  -0x60(%rdi),%ymm4,%ymm0
+11e3:  vfmadd231ps  -0x40(%rdi),%ymm4,%ymm1
+11ef:  vfmadd231ps  -0x20(%rdi),%ymm4,%ymm2
+11fb:  vfmadd231ps  (%rdi),%ymm4,%ymm3
+```
+
+上面仅仅 5 条指令，就把 `B` 上连续 **32 个 float32** 与广播的 `A[i,k]` 完成了 **32 次乘加（64 FLOPs）**！
+
+## 3. 动手练习
+
+1. 如果在 `clang++-19` 编译 `vector.ll` 时去掉 `-mavx2 -mfma`，编译会失败吗？会生成什么指令？
+2. 观察 `11d7 ~ 11fb` 的偏移 `-0x60, -0x40, -0x20, 0x0`，为什么相邻两条 `vfmadd231ps` 的内存地址正好相差 `0x20`（32 字节）？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：不会失败。LLVM 后端会自动把 `vector<8xf32>` 拆成 **2 条 128-bit SSE（`%xmm`）** 乘加指令（`mulps` + `addps`），但会损失一半以上寄存器吞吐量并丧失单周期 FMA 优势。
+- **练习 2**：因为每个 `%ymm` 寄存器宽 `256 bit = 32 Byte = 0x20 Byte`（正好装 8 个 4 字节 `float32`），所以 4 路展开后连续读取的 4 组 `vector<8xf32>` 地址恰好各差 `0x20`！
+
+</Accordion>
+</Accordions>

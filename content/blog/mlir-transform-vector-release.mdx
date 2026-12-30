@@ -1,0 +1,11 @@
+---
+title: "新系列上线：Transform Dialect 与 AVX2 SIMD 向量化实战"
+description: "同一份 256×256 MatMul 三档实测：1.00× → 7.77×（Transform 分块）→ 10.67×（显式 vfmadd231ps）。"
+---
+
+我们上线了新的中后端调优实战系列：**[Transform Dialect 与 AVX2 SIMD 向量化](/docs/projects/mlir-transform-vector)**。
+
+在 `Intel Core Ultra 7 251HX` 上实测三档编译路径：
+- `Scalar (linalg->loops)`：`8.865 ms`（`1.00×`）
+- `Transform Tiled (32×32×32 i-k-j)`：`1.141 ms`（**`7.77×`**，零 C++ 重编）
+- `Explicit vector<8xf32> (AVX2+FMA)`：**`0.831 ms`（`10.67×`）**，`objdump` 实证 4 路展开 `vfmadd231ps` 与 `%ymm` 寄存器！

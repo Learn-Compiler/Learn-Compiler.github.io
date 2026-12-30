@@ -1,0 +1,13 @@
+{
+  "title": "Transform Dialect 与 AVX2 SIMD 向量化",
+  "description": "项目实战 · 声明式调度 + 显式 vector<8xf32>，实测 10.67× 加速与真实 vfmadd231ps",
+  "root": true,
+  "pages": [
+    "index",
+    "01-algorithm-vs-schedule",
+    "02-transform-dialect-tiling",
+    "03-vector-dialect-simd",
+    "04-lowering-to-avx2-asm",
+    "05-three-tier-benchmark"
+  ]
+}

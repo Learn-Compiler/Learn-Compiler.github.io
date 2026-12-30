@@ -1,0 +1,41 @@
+---
+title: "03 显式 vector 方言核函数"
+description: "用 vector<8xf32> 直接对齐 AVX2 256-bit 寄存器，写出 100% 可控的 SIMD 乘加内循环。"
+---
+
+## 1. 核心概念与直觉
+
+<VectorAvx2LaneDiagram />
+
+`Transform` 已经让我们拿到了 `7.77×`，但注意刚才 `objdump` 显示 `lib_transform_tiled.so` 的 `vfmadd = 0`。这一课我们用 MLIR 官方 **`vector` 方言**，显式告诉编译器：**“每一拍打包 8 个 float32 一起算 FMA！”**
+
+## 2. 最小可运行代码（`03_vector_avx2_matmul.mlir` 核心片段）
+
+```llvm
+scf.for %i = %i0 to %i_end step %c1 {
+  scf.for %k = %k0 to %k_end step %c1 {
+    %a_scalar = memref.load %A[%i, %k] : memref<256x256xf32>
+    %a_vec    = vector.broadcast %a_scalar : f32 to vector<8xf32>
+    scf.for %j = %j0 to %j_end step %c8 {
+      %b_vec = vector.load %B[%k, %j] : memref<256x256xf32>, vector<8xf32>
+      %c_vec = vector.load %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+      %acc   = vector.fma %a_vec, %b_vec, %c_vec : vector<8xf32>
+      vector.store %acc, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+    }
+  }
+}
+```
+
+## 3. 动手练习
+
+1. 如果目标机器是 **AVX-512**（`512-bit` 寄存器），应该把 `vector<8xf32>` 和内层步长 `%c8` 改成什么？
+2. 为什么内层向量化必须沿着 `j` 方向（`step 8`），而不能沿着 `k` 方向连续 `vector.load B[k, j]`？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：`512 / 32 = 16` 个 float32，因此把类型改为 **`vector<16xf32>`**、内层步长改为 **`%c16`**（编译选项加上 `-mavx512f`）即可！
+- **练习 2**：在行主序（row-major）存储下，`B[k, j], B[k, j+1], ..., B[k, j+7]` 在内存中是**连续 32 字节**，一次 `vector.load` 就能整条拉进 `%ymm`；而 `B[k, j], B[k+1, j], ...` 相隔 `256 × 4 = 1024 B`，属于跨步访存（Gather），带宽效率极差。
+
+</Accordion>
+</Accordions>

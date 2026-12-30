@@ -1,0 +1,65 @@
+---
+title: "02 Transform Dialect 声明式分块"
+description: "仅用 10 行声明式 Transform 剧本，让 linalg.matmul 在不改一行 C++ 的前提下暴涨 7.77×！"
+---
+
+## 1. 最小可运行代码（`02_transform_matmul.mlir`）
+
+```llvm
+transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
+  %mm = transform.structured.match ops{["linalg.matmul"]} in %root
+    : (!transform.any_op) -> !transform.any_op
+
+  // 1) 按 32x32x32 分块，子矩阵仅 4 KiB，稳稳驻留 L1d!
+  %tiled, %l0, %l1, %l2 = transform.structured.tile_using_for %mm tile_sizes [32, 32, 32]
+    : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+
+  // 2) 泛化为 linalg.generic，再重排循环维度为 i-k-j
+  %gen = transform.structured.generalize %tiled
+    : (!transform.any_op) -> !transform.any_op
+  %inter = transform.structured.interchange %gen iterator_interchange = [0, 2, 1]
+    : (!transform.any_op) -> !transform.any_op
+
+  transform.yield
+}
+```
+
+运行命令：
+
+```bash
+mlir-opt-19 02_transform_matmul.mlir   --transform-interpreter   --test-transform-dialect-erase-schedule > artifacts/02_transformed.mlir
+```
+
+## 2. 真实输出（`02_transformed.mlir`）
+
+Transform 解释器自动生成了 3 层 `step 32` 的外层 `scf.for` + 零拷贝 `memref.subview` + `iterator_types = ["parallel", "reduction", "parallel"]` 的 `linalg.generic`：
+
+```llvm
+scf.for %arg3 = %c0 to %c256 step %c32 {
+  scf.for %arg4 = %c0 to %c256_1 step %c32_2 {
+    scf.for %arg5 = %c0 to %c256_4 step %c32_5 {
+      %subview   = memref.subview %arg0[%arg3, %arg5] [32, 32] [1, 1] : ...
+      %subview_6 = memref.subview %arg1[%arg5, %arg4] [32, 32] [1, 1] : ...
+      %subview_7 = memref.subview %arg2[%arg3, %arg4] [32, 32] [1, 1] : ...
+      linalg.generic {indexing_maps = [#map, #map1, #map2],
+                      iterator_types = ["parallel", "reduction", "parallel"]} ...
+    }
+  }
+}
+```
+
+实测耗时从 **`8.865 ms` 骤降到 `1.141 ms`（`7.77×`）**！
+
+## 3. 动手练习
+
+1. 为什么在调用 `transform.structured.interchange` 之前，必须先调用 `transform.structured.generalize`？
+2. `iterator_interchange = [0, 2, 1]` 分别对应把原本的哪三个循环维度 `(i, j, k)` 换成了什么顺序？
+
+<Accordions>
+<Accordion title="点击查看参考答案">
+
+- **练习 1**：`linalg.matmul` 是语义固定的**命名算子**，不支持任意重排其维度顺序；先用 `generalize` 把它展开成 `linalg.generic`，`interchange` 才能自由调整 `indexing_maps` 与 `iterator_types` 的顺序！
+- **练习 2**：原 `matmul` 迭代器顺序是 `(0: i, 1: j, 2: k)`；应用 `[0, 2, 1]` 后变为 **`(0: i, 2: k, 1: j)`**，即经典的 **缓存友好 `i-k-j` 顺序**，最内层 `j` 沿着 `B` 和 `C` 的连续行地址流式访问！
+
+</Accordion>
+</Accordions>

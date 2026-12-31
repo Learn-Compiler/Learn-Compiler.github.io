@@ -1,112 +1,191 @@
 ---
-title: "03 MLIR 中的 INT8 GEMM"
-description: "完整阅读 71 行 02_int8_mlp.mlir，逐行掌握 extsi → muli → addi → sitofp → dequant → requant。"
+title: "03 自动插入 MLIR quant 方言与降级"
+description: "通过 C++ Pass 自动在纯 FP32 Linalg 上插入 !quant.uniform / quant.qcast / quant.dcast 并降级为 INT8 linalg.generic。"
 ---
 
 ## 1. 为什么必须用 `i32` 累加？
 
 <Int8GemmAccumDiagram />
 
-两个 `int8` 相乘最大值是 `127 × 127 = 16,129`（早已超出 `int8` 上限 `127`！）；累加 `K = 256` 次最大可达 `4,129,024`，因此必须先用 **`arith.extsi i8 to i32`** 无损扩位，再用 **`i32` 累加器**！
+## 2. 第一步：C++ Pass 自动插入官方 `quant` 方言（`02_qdq_quant.mlir`）
 
-## 2. 完整 INT8 量化 MLIR 源码（`02_int8_mlp.mlir`，71 行）
+运行 `build/mini-quant-opt 01_fp32_linalg.mlir --insert-quant-qdq...` 后，编译器自动在每个 `linalg.matmul` 前包裹了 **`quant.qcast` → `quant.dcast`**：
 
 ```llvm
+#map = affine_map<(d0, d1) -> (d0, d1)>
+#map1 = affine_map<(d0, d1) -> (d1)>
 module {
-  func.func @mlp_int8(
-      %Xq: memref<16x128xi8>,
-      %W1q: memref<128x256xi8>,
-      %b1: memref<256xf32>,
-      %W2q: memref<256x64xi8>,
-      %b2: memref<64xf32>,
-      %Y: memref<16x64xf32>) attributes {llvm.emit_c_interface} {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %cB = arith.constant 16 : index
-    %cIN = arith.constant 128 : index
-    %cH = arith.constant 256 : index
-    %cOUT = arith.constant 64 : index
-    %izero = arith.constant 0 : i32
-    %fzero = arith.constant 0.0 : f32
-    %c127 = arith.constant 127.0 : f32
-    %m1 = arith.constant 2.1985339427e-05 : f32
-    %m2 = arith.constant 8.8337681748e-06 : f32
-    %inv_sa = arith.constant 5.5705535577e+01 : f32
-
-    // 中间激活也用 INT8 驻留！(16x256 i8 = 4 KiB，比 FP32 省 4x!)
-    %mid_q = memref.alloca() : memref<16x256xi8>
-
-    // Layer 1: i8 x i8 -> i32 累加 -> 反量化(m1) + b1 -> ReLU -> 重定量(i8)
-    scf.for %i = %c0 to %cB step %c1 {
-      scf.for %j = %c0 to %cH step %c1 {
-        %acc = scf.for %k = %c0 to %cIN step %c1 iter_args(%s = %izero) -> (i32) {
-          %xq8 = memref.load %Xq[%i, %k] : memref<16x128xi8>
-          %wq8 = memref.load %W1q[%k, %j] : memref<128x256xi8>
-          %x32 = arith.extsi %xq8 : i8 to i32
-          %w32 = arith.extsi %wq8 : i8 to i32
-          %p32 = arith.muli %x32, %w32 : i32
-          %ns = arith.addi %s, %p32 : i32
-          scf.yield %ns : i32
-        }
-        %acc_f = arith.sitofp %acc : i32 to f32
-        %deq = arith.mulf %acc_f, %m1 : f32
-        %bv = memref.load %b1[%j] : memref<256xf32>
-        %sum = arith.addf %deq, %bv : f32
-        %relued = arith.maximumf %sum, %fzero : f32
-        %scaled = arith.mulf %relued, %inv_sa : f32
-        %clamped = arith.minimumf %scaled, %c127 : f32
-        %q32 = arith.fptosi %clamped : f32 to i32
-        %q8 = arith.trunci %q32 : i32 to i8
-        memref.store %q8, %mid_q[%i, %j] : memref<16x256xi8>
-      }
-    }
-
-    // Layer 2: i8 x i8 -> i32 累加 -> 反量化(m2) + b2 -> FP32 输出
-    scf.for %i = %c0 to %cB step %c1 {
-      scf.for %j = %c0 to %cOUT step %c1 {
-        %acc = scf.for %k = %c0 to %cH step %c1 iter_args(%s = %izero) -> (i32) {
-          %mq8 = memref.load %mid_q[%i, %k] : memref<16x256xi8>
-          %wq8 = memref.load %W2q[%k, %j] : memref<256x64xi8>
-          %m32 = arith.extsi %mq8 : i8 to i32
-          %w32 = arith.extsi %wq8 : i8 to i32
-          %p32 = arith.muli %m32, %w32 : i32
-          %ns = arith.addi %s, %p32 : i32
-          scf.yield %ns : i32
-        }
-        %acc_f = arith.sitofp %acc : i32 to f32
-        %deq = arith.mulf %acc_f, %m2 : f32
-        %bv = memref.load %b2[%j] : memref<64xf32>
-        %out = arith.addf %deq, %bv : f32
-        memref.store %out, %Y[%i, %j] : memref<16x64xf32>
-      }
-    }
-    return
+  func.func @mlp(%arg0: tensor<16x128xf32>, %arg1: tensor<128x256xf32>, %arg2: tensor<256xf32>, %arg3: tensor<256x64xf32>, %arg4: tensor<64xf32>) -> tensor<16x64xf32> attributes {llvm.emit_c_interface, mini_quant.qdq_pairs = 4 : i64} {
+    %cst = arith.constant 0.000000e+00 : f32
+    %0 = tensor.empty() : tensor<16x256xf32>
+    %1 = linalg.fill ins(%cst : f32) outs(%0 : tensor<16x256xf32>) -> tensor<16x256xf32>
+    %2 = "quant.qcast"(%arg0) : (tensor<16x128xf32>) -> tensor<16x128x!quant.uniform<i8<-127:127>:f32, 0.031589575639859896>>
+    %3 = "quant.dcast"(%2) : (tensor<16x128x!quant.uniform<i8<-127:127>:f32, 0.031589575639859896>>) -> tensor<16x128xf32>
+    %4 = "quant.qcast"(%arg1) : (tensor<128x256xf32>) -> tensor<128x256x!quant.uniform<i8<-127:127>:f32, 6.9596817878287613E-4>>
+    %5 = "quant.dcast"(%4) : (tensor<128x256x!quant.uniform<i8<-127:127>:f32, 6.9596817878287613E-4>>) -> tensor<128x256xf32>
+    %6 = linalg.matmul ins(%3, %5 : tensor<16x128xf32>, tensor<128x256xf32>) outs(%1 : tensor<16x256xf32>) -> tensor<16x256xf32>
+    %7 = tensor.empty() : tensor<16x256xf32>
+    %8 = linalg.generic {indexing_maps = [#map, #map1, #map], iterator_types = ["parallel", "parallel"]} ins(%6, %arg2 : tensor<16x256xf32>, tensor<256xf32>) outs(%7 : tensor<16x256xf32>) {
+    ^bb0(%in: f32, %in_0: f32, %out: f32):
+      %18 = arith.addf %in, %in_0 : f32
+      %19 = arith.maximumf %18, %cst : f32
+      linalg.yield %19 : f32
+    } -> tensor<16x256xf32>
+    %9 = tensor.empty() : tensor<16x64xf32>
+    %10 = linalg.fill ins(%cst : f32) outs(%9 : tensor<16x64xf32>) -> tensor<16x64xf32>
+    %11 = "quant.qcast"(%8) : (tensor<16x256xf32>) -> tensor<16x256x!quant.uniform<i8<-127:127>:f32, 0.017951537304975854>>
+    %12 = "quant.dcast"(%11) : (tensor<16x256x!quant.uniform<i8<-127:127>:f32, 0.017951537304975854>>) -> tensor<16x256xf32>
+    %13 = "quant.qcast"(%arg3) : (tensor<256x64xf32>) -> tensor<256x64x!quant.uniform<i8<-127:127>:f32, 4.9208978733678499E-4>>
+    %14 = "quant.dcast"(%13) : (tensor<256x64x!quant.uniform<i8<-127:127>:f32, 4.9208978733678499E-4>>) -> tensor<256x64xf32>
+    %15 = linalg.matmul ins(%12, %14 : tensor<16x256xf32>, tensor<256x64xf32>) outs(%10 : tensor<16x64xf32>) -> tensor<16x64xf32>
+    %16 = tensor.empty() : tensor<16x64xf32>
+    %17 = linalg.generic {indexing_maps = [#map, #map1, #map], iterator_types = ["parallel", "parallel"]} ins(%15, %arg4 : tensor<16x64xf32>, tensor<64xf32>) outs(%16 : tensor<16x64xf32>) {
+    ^bb0(%in: f32, %in_0: f32, %out: f32):
+      %18 = arith.addf %in, %in_0 : f32
+      linalg.yield %18 : f32
+    } -> tensor<16x64xf32>
+    return %17 : tensor<16x64xf32>
   }
 }
 ```
 
-## 3. 关键指令对照表
+## 3. 第二步：C++ Pass 自动降级为 INT8 Linalg GEMM（`03_int8_linalg.mlir`）
 
-| 指令 | 作用 |
-| --- | --- |
-| `arith.extsi %xq8 : i8 to i32` | 有符号扩位，绝不丢失负数符号 |
-| `arith.muli` + `arith.addi` | 纯整数乘加累加（可映射硬件 VNNI / INT8 Cube） |
-| `arith.sitofp` + `arith.mulf %m1` | 把整数累加结果乘以 `m1 = s_x · s_w1` 反量化回 FP32 |
-| `arith.maximumf %sum, 0.0` | ReLU 激活（结果非负，因此重定量只需上界截断！） |
-| `arith.fptosi` + `arith.trunci : i32 to i8` | 把缩放后的激活值重定量回 `i8`，让中间缓冲也省 **4×**！ |
+运行 `build/mini-quant-opt 02_qdq_quant.mlir --lower-quant-to-int8-linalg` 后，QDQ 节点被自动改写为 **`linalg.generic(f32→i8)` + `linalg.generic(i8×i8→i32)` + `linalg.generic(sitofp * m_scale)`**（**全程零手写 `scf.for`！**）：
+
+```llvm
+#map = affine_map<(d0, d1) -> (d0, d1)>
+#map1 = affine_map<(d0, d1, d2) -> (d0, d2)>
+#map2 = affine_map<(d0, d1, d2) -> (d2, d1)>
+#map3 = affine_map<(d0, d1, d2) -> (d0, d1)>
+#map4 = affine_map<(d0, d1) -> (d1)>
+module {
+  func.func @mlp(%arg0: tensor<16x128xf32>, %arg1: tensor<128x256xf32>, %arg2: tensor<256xf32>, %arg3: tensor<256x64xf32>, %arg4: tensor<64xf32>) -> tensor<16x64xf32> attributes {llvm.emit_c_interface, mini_quant.qdq_pairs = 4 : i64} {
+    %cst = arith.constant 0.000000e+00 : f32
+    %0 = tensor.empty() : tensor<16x256xf32>
+    %1 = linalg.fill ins(%cst : f32) outs(%0 : tensor<16x256xf32>) -> tensor<16x256xf32>
+    %2 = tensor.empty() : tensor<16x128xi8>
+    %cst_0 = arith.constant 31.6560116 : f32
+    %cst_1 = arith.constant -1.270000e+02 : f32
+    %cst_2 = arith.constant 1.270000e+02 : f32
+    %3 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%arg0 : tensor<16x128xf32>) outs(%2 : tensor<16x128xi8>) {
+    ^bb0(%in: f32, %out: i8):
+      %26 = arith.mulf %in, %cst_0 : f32
+      %27 = arith.minimumf %26, %cst_2 : f32
+      %28 = arith.maximumf %27, %cst_1 : f32
+      %29 = arith.fptosi %28 : f32 to i32
+      %30 = arith.trunci %29 : i32 to i8
+      linalg.yield %30 : i8
+    } -> tensor<16x128xi8>
+    %4 = tensor.empty() : tensor<128x256xi8>
+    %cst_3 = arith.constant 1436.84729 : f32
+    %cst_4 = arith.constant -1.270000e+02 : f32
+    %cst_5 = arith.constant 1.270000e+02 : f32
+    %5 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%arg1 : tensor<128x256xf32>) outs(%4 : tensor<128x256xi8>) {
+    ^bb0(%in: f32, %out: i8):
+      %26 = arith.mulf %in, %cst_3 : f32
+      %27 = arith.minimumf %26, %cst_5 : f32
+      %28 = arith.maximumf %27, %cst_4 : f32
+      %29 = arith.fptosi %28 : f32 to i32
+      %30 = arith.trunci %29 : i32 to i8
+      linalg.yield %30 : i8
+    } -> tensor<128x256xi8>
+    %6 = tensor.empty() : tensor<16x256xi32>
+    %c0_i32 = arith.constant 0 : i32
+    %7 = linalg.fill ins(%c0_i32 : i32) outs(%6 : tensor<16x256xi32>) -> tensor<16x256xi32>
+    %8 = linalg.generic {indexing_maps = [#map1, #map2, #map3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%3, %5 : tensor<16x128xi8>, tensor<128x256xi8>) outs(%7 : tensor<16x256xi32>) {
+    ^bb0(%in: i8, %in_15: i8, %out: i32):
+      %26 = arith.extsi %in : i8 to i32
+      %27 = arith.extsi %in_15 : i8 to i32
+      %28 = arith.muli %26, %27 : i32
+      %29 = arith.addi %out, %28 : i32
+      linalg.yield %29 : i32
+    } -> tensor<16x256xi32>
+    %cst_6 = arith.constant 2.19853391E-5 : f32
+    %9 = tensor.empty() : tensor<16x256xf32>
+    %10 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%8 : tensor<16x256xi32>) outs(%9 : tensor<16x256xf32>) {
+    ^bb0(%in: i32, %out: f32):
+      %26 = arith.sitofp %in : i32 to f32
+      %27 = arith.mulf %26, %cst_6 : f32
+      linalg.yield %27 : f32
+    } -> tensor<16x256xf32>
+    %11 = tensor.empty() : tensor<16x256xf32>
+    %12 = linalg.generic {indexing_maps = [#map, #map4, #map], iterator_types = ["parallel", "parallel"]} ins(%10, %arg2 : tensor<16x256xf32>, tensor<256xf32>) outs(%11 : tensor<16x256xf32>) {
+    ^bb0(%in: f32, %in_15: f32, %out: f32):
+      %26 = arith.addf %in, %in_15 : f32
+      %27 = arith.maximumf %26, %cst : f32
+      linalg.yield %27 : f32
+    } -> tensor<16x256xf32>
+    %13 = tensor.empty() : tensor<16x64xf32>
+    %14 = linalg.fill ins(%cst : f32) outs(%13 : tensor<16x64xf32>) -> tensor<16x64xf32>
+    %15 = tensor.empty() : tensor<16x256xi8>
+    %cst_7 = arith.constant 55.7055359 : f32
+    %cst_8 = arith.constant -1.270000e+02 : f32
+    %cst_9 = arith.constant 1.270000e+02 : f32
+    %16 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%12 : tensor<16x256xf32>) outs(%15 : tensor<16x256xi8>) {
+    ^bb0(%in: f32, %out: i8):
+      %26 = arith.mulf %in, %cst_7 : f32
+      %27 = arith.minimumf %26, %cst_9 : f32
+      %28 = arith.maximumf %27, %cst_8 : f32
+      %29 = arith.fptosi %28 : f32 to i32
+      %30 = arith.trunci %29 : i32 to i8
+      linalg.yield %30 : i8
+    } -> tensor<16x256xi8>
+    %17 = tensor.empty() : tensor<256x64xi8>
+    %cst_10 = arith.constant 2032.14941 : f32
+    %cst_11 = arith.constant -1.270000e+02 : f32
+    %cst_12 = arith.constant 1.270000e+02 : f32
+    %18 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%arg3 : tensor<256x64xf32>) outs(%17 : tensor<256x64xi8>) {
+    ^bb0(%in: f32, %out: i8):
+      %26 = arith.mulf %in, %cst_10 : f32
+      %27 = arith.minimumf %26, %cst_12 : f32
+      %28 = arith.maximumf %27, %cst_11 : f32
+      %29 = arith.fptosi %28 : f32 to i32
+      %30 = arith.trunci %29 : i32 to i8
+      linalg.yield %30 : i8
+    } -> tensor<256x64xi8>
+    %19 = tensor.empty() : tensor<16x64xi32>
+    %c0_i32_13 = arith.constant 0 : i32
+    %20 = linalg.fill ins(%c0_i32_13 : i32) outs(%19 : tensor<16x64xi32>) -> tensor<16x64xi32>
+    %21 = linalg.generic {indexing_maps = [#map1, #map2, #map3], iterator_types = ["parallel", "parallel", "reduction"]} ins(%16, %18 : tensor<16x256xi8>, tensor<256x64xi8>) outs(%20 : tensor<16x64xi32>) {
+    ^bb0(%in: i8, %in_15: i8, %out: i32):
+      %26 = arith.extsi %in : i8 to i32
+      %27 = arith.extsi %in_15 : i8 to i32
+      %28 = arith.muli %26, %27 : i32
+      %29 = arith.addi %out, %28 : i32
+      linalg.yield %29 : i32
+    } -> tensor<16x64xi32>
+    %cst_14 = arith.constant 8.83376833E-6 : f32
+    %22 = tensor.empty() : tensor<16x64xf32>
+    %23 = linalg.generic {indexing_maps = [#map, #map], iterator_types = ["parallel", "parallel"]} ins(%21 : tensor<16x64xi32>) outs(%22 : tensor<16x64xf32>) {
+    ^bb0(%in: i32, %out: f32):
+      %26 = arith.sitofp %in : i32 to f32
+      %27 = arith.mulf %26, %cst_14 : f32
+      linalg.yield %27 : f32
+    } -> tensor<16x64xf32>
+    %24 = tensor.empty() : tensor<16x64xf32>
+    %25 = linalg.generic {indexing_maps = [#map, #map4, #map], iterator_types = ["parallel", "parallel"]} ins(%23, %arg4 : tensor<16x64xf32>, tensor<64xf32>) outs(%24 : tensor<16x64xf32>) {
+    ^bb0(%in: f32, %in_15: f32, %out: f32):
+      %26 = arith.addf %in, %in_15 : f32
+      linalg.yield %26 : f32
+    } -> tensor<16x64xf32>
+    return %25 : tensor<16x64xf32>
+  }
+}
+```
 
 ---
 
 ## 动手练习
 
-1. 如果某层 `ReLU` 之前的输出已经经过 `arith.maximumf %sum, %fzero`（非负），那在重定量回 `i8` 时还需要再做 `max(..., -127.0)` 下界截断吗？
-2. 为什么我们在 `emit_int8` 中存的是 `inv_sa = 1.0 / s_act1` 而不是每次除以 `s_act1`？
+1. 如果在 `01_fp32_linalg.mlir` 里再加第 3 个 `linalg.matmul`，我们的 `InsertQuantQDQPass` 和 `LowerQuantToInt8LinalgPass` 需要改循环逻辑吗？
+2. 为什么要先用 `quant.qcast` + `quant.dcast` 形成 **QDQ 中间态**，而不是一步直接替换成 `i8`？
 
 <Accordions>
 <Accordion title="点击查看参考答案">
 
-- **练习 1**：**不需要**！经过 `ReLU` 后结果一定 `>= 0`，乘正数 `inv_sa` 后依然 `>= 0`，所以只需要做上界 `minimumf %scaled, %c127` 即可安全转回 `i8`（生产环境甚至可以用 `uint8 [0, 255]` 白赚 1 bit 精度！）。
-- **练习 2**：浮点**乘法**的吞吐和延迟远优于浮点**除法**；把 `1.0 / s_act1` 在编译期提前算成常量 `inv_sa`，内循环就能把除法变成更快的乘法。
+- **练习 1**：只需要给第 3 个 `matmul` 补上校准 `scale` 参数（例如改为读 JSON 或数组）；两个 Pass 都是通过 `func.walk<linalg::MatmulOp>` 自动扫描全图的！
+- **练习 2**：QDQ（Quantize-Dequantize）保持了张量浮点语义不变，便于在量化后先做 **FakeQuant 精度校验、算子融合与常量折叠**，同时让“量化策略选择（校准/插点）”与“目标降级（`i8`/`i4`/硬件指令）”彻底解耦！
 
 </Accordion>
 </Accordions>

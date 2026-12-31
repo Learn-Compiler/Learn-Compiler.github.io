@@ -1,132 +1,30 @@
 ---
-title: "05 三档复盘与迁移 RISC-V RVV"
-description: "完整展示 bench_and_verify.py 源码、三档实测结果以及寄存器分块进阶改法。"
+title: "05 三档全自动复盘与迁移 RISC-V RVV"
+description: "回顾同一份 linalg.matmul 经纯声明式调度跑出 1.00× → 7.28× → 9.89× 的真实曲线。"
 ---
 
-## 1. 完整基准测试与汇编统计脚本（`bench_and_verify.py`）
-
-```python
-"""对比 Scalar vs Transform Tiled vs Explicit AVX2 Vector 三档 MatMul 的精度、耗时与汇编指令数。"""
-from __future__ import annotations
-import ctypes
-import subprocess
-import time
-from pathlib import Path
-import numpy as np
-
-
-class MemRef2DF32(ctypes.Structure):
-    _fields_ = [
-        ("allocated", ctypes.POINTER(ctypes.c_float)),
-        ("aligned", ctypes.POINTER(ctypes.c_float)),
-        ("offset", ctypes.c_int64),
-        ("sizes", ctypes.c_int64 * 2),
-        ("strides", ctypes.c_int64 * 2),
-    ]
-
-
-def to_m(arr: np.ndarray) -> MemRef2DF32:
-    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    return MemRef2DF32(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
-
-
-def bench(so_path: Path, sym: str, A, B, C, warmup=3, iters=20) -> float:
-    lib = ctypes.CDLL(str(so_path))
-    fn = getattr(lib, sym)
-    p = ctypes.POINTER(MemRef2DF32)
-    fn.argtypes = [p, p, p]
-    fn.restype = None
-    am, bm, cm = to_m(A), to_m(B), to_m(C)
-    for _ in range(warmup):
-        fn(ctypes.byref(am), ctypes.byref(bm), ctypes.byref(cm))
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        fn(ctypes.byref(am), ctypes.byref(bm), ctypes.byref(cm))
-    t1 = time.perf_counter()
-    return (t1 - t0) * 1000.0 / iters
-
-
-def count_asm(so_path: Path) -> tuple[int, int]:
-    asm = subprocess.run(["objdump", "-d", str(so_path)], stdout=subprocess.PIPE, text=True).stdout
-    vfmadd = sum(1 for l in asm.splitlines() if "vfmadd" in l)
-    ymm = sum(1 for l in asm.splitlines() if "%ymm" in l)
-    return vfmadd, ymm
-
-
-def main() -> None:
-    art = Path(__file__).resolve().parent / "artifacts"
-    rng = np.random.default_rng(123)
-    A = np.ascontiguousarray(rng.standard_normal((256, 256), dtype=np.float32))
-    B = np.ascontiguousarray(rng.standard_normal((256, 256), dtype=np.float32))
-    golden = (A @ B).astype(np.float32)
-
-    cases = [
-        ("Scalar (linalg->loops)", art / "lib_scalar.so", "_mlir_ciface_matmul_scalar"),
-        ("Transform Tiled (32x32x32 i-k-j)", art / "lib_transform_tiled.so", "_mlir_ciface_matmul_tiled"),
-        ("Explicit Vector<8xf32> (AVX2+FMA)", art / "lib_vector_avx2.so", "_mlir_ciface_matmul_vector"),
-    ]
-
-    print("=== 三档 MatMul 编译优化实测对比 (256x256 f32, iters=20) ===")
-    base_ms = None
-    for label, so, sym in cases:
-        C = np.zeros((256, 256), dtype=np.float32)
-        ms = bench(so, sym, A, B, C)
-        err = float(np.max(np.abs(C - golden)))
-        vfmadd, ymm = count_asm(so)
-        if base_ms is None:
-            base_ms = ms
-        sp = base_ms / ms
-        print(f"  [{label:34s}] {ms:6.3f} ms | {sp:5.2f}x | err={err:.3e} | vfmadd={vfmadd:2d} | ymm_lines={ymm:2d}")
-        if err >= 1e-4:
-            print("  Result: FAIL")
-            raise SystemExit(1)
-    print("  Result: PASS")
-
-
-if __name__ == "__main__":
-    main()
-```
-
-## 2. 真实终端输出
+## 1. 真实终端输出
 
 ```text
 === 三档 MatMul 编译优化实测对比 (256x256 f32, iters=20) ===
-  [Scalar (linalg->loops)            ]  8.865 ms |  1.00x | err=5.341e-05 | vfmadd= 0 | ymm_lines= 0
-  [Transform Tiled (32x32x32 i-k-j)  ]  1.141 ms |  7.77x | err=5.341e-05 | vfmadd= 0 | ymm_lines= 0
-  [Explicit Vector<8xf32> (AVX2+FMA) ]  0.831 ms | 10.67x | err=5.341e-05 | vfmadd= 8 | ymm_lines=26
+  [Scalar (linalg->loops)            ]  8.501 ms |  1.00x | err=5.341e-05 | vfmadd= 0 | ymm_lines= 0
+  [Transform Tiled (32x32x32 i-k-j)  ]  1.168 ms |  7.28x | err=5.341e-05 | vfmadd= 0 | ymm_lines= 0
+  [Transform Auto-Vectorize (AVX2+FMA)]  0.859 ms |  9.89x | err=5.341e-05 | vfmadd= 8 | ymm_lines=34
   Result: PASS
 ```
 
-## 3. 寄存器分块（Register Blocking）进阶思路
-
-把内层 `vector.load/store %C` 提到 `k` 循环外，用 `scf.for ... iter_args(%c_vec = %init)` 把累加向量留在 `%ymm` 里跨整个 `k` 循环累加：
-
-```llvm
-%c_init = vector.load %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
-%c_final = scf.for %k = %k0 to %k_end step %c1 iter_args(%c_acc = %c_init) -> (vector<8xf32>) {
-  %a_s = memref.load %A[%i, %k] : memref<256x256xf32>
-  %a_v = vector.broadcast %a_s : f32 to vector<8xf32>
-  %b_v = vector.load %B[%k, %j] : memref<256x256xf32>, vector<8xf32>
-  %next = vector.fma %a_v, %b_v, %c_acc : vector<8xf32>
-  scf.yield %next : vector<8xf32>
-}
-vector.store %c_final, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
-```
-
-（注意：复制到真实 `.mlir` 时保留单花括号即可。）
-
-迁移到 **RISC-V RVV / ARM SVE** 时，只需使用可扩展向量 `vector<[4]xf32>` 并在后端切换 target triple 与 `-mattr=+v`！
+全部 3 档都是从**一模一样的高层 `linalg.matmul`** 出发，零手写低层 `scf.for`、零手写 `vector.fma`！
 
 ---
 
 ## 动手练习
 
-1. 想一想：如果把 `03_vector_avx2_matmul.mlir` 里的 `tile` 外循环改为 **`k0` 在 `j0` 外面**（当前已如此），为什么还要加 `vector.fma`？如果同时把 `C` 块的累加向量留在寄存器里跨 `k` 循环不每次 `vector.store`，预期还会变快吗？
+1. 如果把微核分块 `[4, 8, 1]` 改成 `[8, 8, 1]`，寄存器压力和 `%ymm` 数量会如何变化？
 
 <Accordions>
 <Accordion title="点击查看参考答案">
 
-- **练习 1**：**会明显更快！** 当前 `03_vector_avx2_matmul.mlir` 内层每算完 1 次 `k` 就会执行一次 `vector.load %C` 和 `vector.store %C`（频繁读写栈/L1）。如果把 `j` 放进寄存器累加器（用 `scf.for ... iter_args(%c_vec = ...)` 把 `vector<8xf32>` 留在 `%ymm` 里跨整个 `k` 循环累加，循环结束后只 `store` 一次），还能再榨出可观的寄存器级加速（这就是经典的 **Register Blocking / Micro-kernel** 技巧！）。
+- AVX2 一共有 16 个 `%ymm` 寄存器；`[4, 8, 1]` 仅需 4 个累加寄存器（`ymm0..ymm3`）+ 若干临时寄存器，非常从容；如果直接扩大到 `[8, 8, 1]`，累加器占用 8 个寄存器，配合循环展开可能导致轻微寄存器溢出（Spill），实际需要按目标微架构做 Auto-tuning！
 
 </Accordion>
 </Accordions>

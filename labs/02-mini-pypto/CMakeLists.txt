@@ -44,7 +44,7 @@ add_executable(mini-pypto-opt
   lib/PyPTO/TileFusionPass.cpp
   lib/PyPTO/CoreSchedulePass.cpp
   lib/PyPTO/DoubleBufferPass.cpp
-  lib/PyPTO/ConvertPyPTOToStandardPass.cpp
+  lib/PyPTO/ConvertPyPTOToLinalgPass.cpp
   tools/mini-pypto-opt.cpp
 )
 
@@ -66,6 +66,7 @@ target_link_libraries(mini-pypto-opt PRIVATE
   MLIRArithDialect
   MLIRMemRefDialect
   MLIRSCFDialect
+  MLIRLinalgDialect
   MLIRTransforms
 )
 

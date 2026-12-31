@@ -55,7 +55,7 @@ def main() -> None:
     cases = [
         ("Scalar (linalg->loops)", art / "lib_scalar.so", "_mlir_ciface_matmul_scalar"),
         ("Transform Tiled (32x32x32 i-k-j)", art / "lib_transform_tiled.so", "_mlir_ciface_matmul_tiled"),
-        ("Explicit Vector<8xf32> (AVX2+FMA)", art / "lib_vector_avx2.so", "_mlir_ciface_matmul_vector"),
+        ("Transform Auto-Vectorize (AVX2+FMA)", art / "lib_vector_avx2.so", "_mlir_ciface_matmul_vector"),
     ]
 
     print("=== 三档 MatMul 编译优化实测对比 (256x256 f32, iters=20) ===")

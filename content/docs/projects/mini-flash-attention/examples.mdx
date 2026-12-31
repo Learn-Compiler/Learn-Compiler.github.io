@@ -1,18 +1,24 @@
 ---
-title: "完整源码实验室（3 份文件）"
-description: "mini-flash-attention 全套可运行源码在线浏览与一键复制，均来自 labs/03-mini-flash-attention/ 实测版本。"
+title: "完整源码实验室（9 份文件）"
+description: "mini-flash-attention 全套真实 MLIR C++ Pass / TableGen / Transform 源码在线浏览（来自 labs/03-mini-flash-attention/）。"
 ---
 
-> 以下全部 **3 份**源码均由 `labs/03-mini-flash-attention/` 实测目录原文同步生成，可直接在线复制或对照章节阅读。
+> 以下全部 **9 份**源码均由 `labs/03-mini-flash-attention/` 实测目录原文同步生成（已升级为**真编译器自动降级**架构，零手写低层 `scf.for` 捷径）。
 > GitHub 目录：[Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/03-mini-flash-attention](https://github.com/Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/03-mini-flash-attention)
 
 ## 文件索引
 
 | 文件路径 | 语言 | 行数 |
 | --- | --- | --- |
-| [`Makefile`](#makefile) | `makefile` | 40 |
-| [`attention_mlir.py`](#attention-mlir-py) | `python` | 214 |
+| [`01_high_level_attention.mlir`](#01-high-level-attention-mlir) | `llvm` | 13 |
+| [`CMakeLists.txt`](#cmakelists-txt) | `cmake` | 52 |
+| [`Makefile`](#makefile) | `makefile` | 50 |
 | [`bench_and_verify.py`](#bench-and-verify-py) | `python` | 95 |
+| [`include/Flash/FlashDialect.h`](#include-flash-flashdialect-h) | `cpp` | 15 |
+| [`include/Flash/FlashOps.td`](#include-flash-flashops-td) | `llvm` | 26 |
+| [`lib/FlashDialect.cpp`](#lib-flashdialect-cpp) | `cpp` | 17 |
+| [`lib/LowerAttentionPass.cpp`](#lib-lowerattentionpass-cpp) | `cpp` | 286 |
+| [`tools/mini-flash-opt.cpp`](#tools-mini-flash-opt-cpp) | `cpp` | 23 |
 
 ---
 
@@ -25,12 +31,96 @@ make run
 
 ---
 
+## `01_high_level_attention.mlir` [#01-high-level-attention-mlir]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/01_high_level_attention.mlir`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/01_high_level_attention.mlir)
+
+```llvm
+// 高层 FlashAttention IR —— 仅 1 条 flash.attention 算子，零手写 scf.for！
+// 同一个输入分别交给 --lower-attention-naive 与 --lower-attention-flash 自动降级。
+module {
+  func.func @attention(
+      %Q: memref<256x64xf32>,
+      %K: memref<256x64xf32>,
+      %V: memref<256x64xf32>,
+      %O: memref<256x64xf32>) attributes {llvm.emit_c_interface} {
+    flash.attention %Q, %K, %V, %O {br = 32 : i64, bc = 32 : i64, scale = 0.125 : f32}
+      : memref<256x64xf32>, memref<256x64xf32>, memref<256x64xf32>, memref<256x64xf32>
+    return
+  }
+}
+```
+
+---
+
+## `CMakeLists.txt` [#cmakelists-txt]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/CMakeLists.txt`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/CMakeLists.txt)
+
+```cmake
+cmake_minimum_required(VERSION 3.20)
+project(mini_flash_opt LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(MLIR REQUIRED CONFIG)
+list(APPEND CMAKE_MODULE_PATH "${MLIR_CMAKE_DIR}")
+list(APPEND CMAKE_MODULE_PATH "${LLVM_CMAKE_DIR}")
+include(TableGen)
+include(AddLLVM)
+include(AddMLIR)
+include(HandleLLVMOptions)
+
+include_directories(${LLVM_INCLUDE_DIRS} ${MLIR_INCLUDE_DIRS})
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+include_directories(${CMAKE_CURRENT_BINARY_DIR}/include)
+link_directories(${LLVM_BUILD_LIBRARY_DIR})
+add_definitions(${LLVM_DEFINITIONS})
+
+file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/include/Flash)
+
+set(LLVM_TARGET_DEFINITIONS include/Flash/FlashOps.td)
+mlir_tablegen(include/Flash/FlashDialect.h.inc -gen-dialect-decls -dialect=flash)
+mlir_tablegen(include/Flash/FlashDialect.cpp.inc -gen-dialect-defs -dialect=flash)
+mlir_tablegen(include/Flash/FlashOps.h.inc -gen-op-decls)
+mlir_tablegen(include/Flash/FlashOps.cpp.inc -gen-op-defs)
+add_public_tablegen_target(FlashIncGen)
+
+add_executable(mini-flash-opt
+  lib/FlashDialect.cpp
+  lib/LowerAttentionPass.cpp
+  tools/mini-flash-opt.cpp
+)
+add_dependencies(mini-flash-opt FlashIncGen)
+
+llvm_update_compile_flags(mini-flash-opt)
+
+target_link_libraries(mini-flash-opt PRIVATE
+  MLIRIR
+  MLIRPass
+  MLIRSupport
+  MLIROptLib
+  MLIRFuncDialect
+  MLIRArithDialect
+  MLIRMemRefDialect
+  MLIRSCFDialect
+  MLIRMathDialect
+  MLIRTransforms
+)
+
+mlir_check_all_link_libraries(mini-flash-opt)
+```
+
+---
+
 ## `Makefile` [#makefile]
 
 GitHub 原文件：[`labs/03-mini-flash-attention/Makefile`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/Makefile)
 
 ```makefile
-# Learn-Compiler Lab 03: mini-flash-attention (Online Softmax & Tiled FlashAttention in MLIR 19)
+# Learn-Compiler Lab 03: Real TableGen flash.attention Dialect + C++ Auto Lowering
+OPT := build/mini-flash-opt
 ART := artifacts
 PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
 
@@ -45,12 +135,21 @@ LOWER_FLAGS := \
   --convert-cf-to-llvm \
   --reconcile-unrealized-casts
 
-.PHONY: all emit compile bench run clean
+.PHONY: all build-opt lower compile bench run clean
 
 all: run
 
-emit:
-	python3 -B attention_mlir.py --out-dir $(ART)
+build-opt:
+	cmake -S . -B build -G Ninja \
+	  -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir \
+	  -DCMAKE_BUILD_TYPE=Release
+	cmake --build build -j$$(nproc)
+
+lower:
+	mkdir -p $(ART)
+	# 同一个高层 flash.attention，由两个 C++ Pass 自动降级！
+	$(OPT) 01_high_level_attention.mlir --lower-attention-naive > $(ART)/01_naive_attention.mlir
+	$(OPT) 01_high_level_attention.mlir --lower-attention-flash > $(ART)/02_flash_attention.mlir
 
 compile:
 	mlir-opt-19 $(ART)/01_naive_attention.mlir $(LOWER_FLAGS) > $(ART)/naive_llvm.mlir
@@ -66,233 +165,10 @@ bench:
 	  --naive-so $(ART)/lib_naive_attn.so \
 	  --flash-so $(ART)/lib_flash_attn.so
 
-run: emit compile bench
+run: build-opt lower compile bench
 
 clean:
-	rm -rf $(ART)
-```
-
----
-
-## `attention_mlir.py` [#attention-mlir-py]
-
-GitHub 原文件：[`labs/03-mini-flash-attention/attention_mlir.py`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/attention_mlir.py)
-
-```python
-"""生成两份真实 MLIR 19 文件：Naive Attention (O(S^2)) vs Tiled FlashAttention (Online Softmax)."""
-from __future__ import annotations
-import argparse
-import math
-from pathlib import Path
-
-SEQ = 256
-DIM = 64
-BR = 32
-BC = 32
-SCALE = 1.0 / math.sqrt(DIM)  # 0.125
-
-
-def gen_naive_attention() -> str:
-    return f"""// Naive Attention: materializes full {SEQ}x{SEQ} scores & probs buffers (512 KiB intermediate!)
-module {{
-  func.func @naive_attention(%Q: memref<{SEQ}x{DIM}xf32>, %K: memref<{SEQ}x{DIM}xf32>, %V: memref<{SEQ}x{DIM}xf32>, %O: memref<{SEQ}x{DIM}xf32>) attributes {{llvm.emit_c_interface}} {{
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %cS = arith.constant {SEQ} : index
-    %cD = arith.constant {DIM} : index
-    %zero = arith.constant 0.0 : f32
-    %neg_inf = arith.constant -3.40282347e+38 : f32
-    %scale = arith.constant {SCALE:.8f} : f32
-
-    // O(S^2) 中间矩阵：scores (256 KiB) + probs (256 KiB) = 512 KiB
-    %scores = memref.alloc() : memref<{SEQ}x{SEQ}xf32>
-    %probs = memref.alloc() : memref<{SEQ}x{SEQ}xf32>
-
-    // 1) scores = (Q @ K^T) * scale
-    scf.for %i = %c0 to %cS step %c1 {{
-      scf.for %j = %c0 to %cS step %c1 {{
-        %acc = scf.for %d = %c0 to %cD step %c1 iter_args(%sum = %zero) -> (f32) {{
-          %qv = memref.load %Q[%i, %d] : memref<{SEQ}x{DIM}xf32>
-          %kv = memref.load %K[%j, %d] : memref<{SEQ}x{DIM}xf32>
-          %p = arith.mulf %qv, %kv : f32
-          %ns = arith.addf %sum, %p : f32
-          scf.yield %ns : f32
-        }}
-        %scaled = arith.mulf %acc, %scale : f32
-        memref.store %scaled, %scores[%i, %j] : memref<{SEQ}x{SEQ}xf32>
-      }}
-    }}
-
-    // 2) Safe Softmax (2 passes over scores row)
-    scf.for %i = %c0 to %cS step %c1 {{
-      %row_max = scf.for %j = %c0 to %cS step %c1 iter_args(%m = %neg_inf) -> (f32) {{
-        %sv = memref.load %scores[%i, %j] : memref<{SEQ}x{SEQ}xf32>
-        %nm = arith.maximumf %m, %sv : f32
-        scf.yield %nm : f32
-      }}
-      %row_sum = scf.for %j = %c0 to %cS step %c1 iter_args(%s = %zero) -> (f32) {{
-        %sv = memref.load %scores[%i, %j] : memref<{SEQ}x{SEQ}xf32>
-        %diff = arith.subf %sv, %row_max : f32
-        %e = math.exp %diff : f32
-        memref.store %e, %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
-        %ns = arith.addf %s, %e : f32
-        scf.yield %ns : f32
-      }}
-      scf.for %j = %c0 to %cS step %c1 {{
-        %e = memref.load %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
-        %p = arith.divf %e, %row_sum : f32
-        memref.store %p, %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
-      }}
-    }}
-
-    // 3) O = probs @ V
-    scf.for %i = %c0 to %cS step %c1 {{
-      scf.for %d = %c0 to %cD step %c1 {{
-        %acc = scf.for %j = %c0 to %cS step %c1 iter_args(%sum = %zero) -> (f32) {{
-          %pv = memref.load %probs[%i, %j] : memref<{SEQ}x{SEQ}xf32>
-          %vv = memref.load %V[%j, %d] : memref<{SEQ}x{DIM}xf32>
-          %p = arith.mulf %pv, %vv : f32
-          %ns = arith.addf %sum, %p : f32
-          scf.yield %ns : f32
-        }}
-        memref.store %acc, %O[%i, %d] : memref<{SEQ}x{DIM}xf32>
-      }}
-    }}
-
-    memref.dealloc %scores : memref<{SEQ}x{SEQ}xf32>
-    memref.dealloc %probs : memref<{SEQ}x{SEQ}xf32>
-    return
-  }}
-}}
-"""
-
-
-def gen_flash_attention() -> str:
-    return f"""// FlashAttention (Online Softmax): zero SxS global matrix! Only {BR}x{BC} (4 KiB) score tile!
-module {{
-  func.func @flash_attention(%Q: memref<{SEQ}x{DIM}xf32>, %K: memref<{SEQ}x{DIM}xf32>, %V: memref<{SEQ}x{DIM}xf32>, %O: memref<{SEQ}x{DIM}xf32>) attributes {{llvm.emit_c_interface}} {{
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %cS = arith.constant {SEQ} : index
-    %cD = arith.constant {DIM} : index
-    %cBr = arith.constant {BR} : index
-    %cBc = arith.constant {BC} : index
-    %zero = arith.constant 0.0 : f32
-    %neg_inf = arith.constant -3.40282347e+38 : f32
-    %scale = arith.constant {SCALE:.8f} : f32
-
-    // O(Br * Bc) 片上暂存：4 KiB 分数块 + 128B m_i + 128B l_i + 8 KiB O_tile = 12.25 KiB
-    %s_tile = memref.alloca() : memref<{BR}x{BC}xf32>
-    %m_i = memref.alloca() : memref<{BR}xf32>
-    %l_i = memref.alloca() : memref<{BR}xf32>
-    %o_tile = memref.alloca() : memref<{BR}x{DIM}xf32>
-
-    scf.for %i0 = %c0 to %cS step %cBr {{
-      // 初始化 Online Softmax 状态 (m_i = -inf, l_i = 0, o_tile = 0)
-      scf.for %r = %c0 to %cBr step %c1 {{
-        memref.store %neg_inf, %m_i[%r] : memref<{BR}xf32>
-        memref.store %zero, %l_i[%r] : memref<{BR}xf32>
-        scf.for %d = %c0 to %cD step %c1 {{
-          memref.store %zero, %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
-        }}
-      }}
-
-      // 流式遍历 K/V 块（j0 = 0, 32, 64, ..., 224）
-      scf.for %j0 = %c0 to %cS step %cBc {{
-        // 1) AIC-like: 计算当前 Br x Bc 分数块 S_ij = (Q_i @ K_j^T) * scale
-        scf.for %r = %c0 to %cBr step %c1 {{
-          %gi = arith.addi %i0, %r : index
-          scf.for %c = %c0 to %cBc step %c1 {{
-            %gj = arith.addi %j0, %c : index
-            %acc = scf.for %d = %c0 to %cD step %c1 iter_args(%sum = %zero) -> (f32) {{
-              %qv = memref.load %Q[%gi, %d] : memref<{SEQ}x{DIM}xf32>
-              %kv = memref.load %K[%gj, %d] : memref<{SEQ}x{DIM}xf32>
-              %p = arith.mulf %qv, %kv : f32
-              %ns = arith.addf %sum, %p : f32
-              scf.yield %ns : f32
-            }}
-            %sc = arith.mulf %acc, %scale : f32
-            memref.store %sc, %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
-          }}
-        }}
-
-        // 2) AIV-like: Online Softmax 更新 m_new, alpha, l_new 并重标定 O_tile
-        scf.for %r = %c0 to %cBr step %c1 {{
-          %m_old = memref.load %m_i[%r] : memref<{BR}xf32>
-          %l_old = memref.load %l_i[%r] : memref<{BR}xf32>
-
-          %m_new = scf.for %c = %c0 to %cBc step %c1 iter_args(%m = %m_old) -> (f32) {{
-            %sv = memref.load %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
-            %nm = arith.maximumf %m, %sv : f32
-            scf.yield %nm : f32
-          }}
-
-          %m_diff = arith.subf %m_old, %m_new : f32
-          %alpha = math.exp %m_diff : f32
-
-          %l_ij = scf.for %c = %c0 to %cBc step %c1 iter_args(%s = %zero) -> (f32) {{
-            %sv = memref.load %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
-            %d_val = arith.subf %sv, %m_new : f32
-            %p = math.exp %d_val : f32
-            memref.store %p, %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
-            %ns = arith.addf %s, %p : f32
-            scf.yield %ns : f32
-          }}
-
-          %l_scaled = arith.mulf %l_old, %alpha : f32
-          %l_new = arith.addf %l_scaled, %l_ij : f32
-          memref.store %m_new, %m_i[%r] : memref<{BR}xf32>
-          memref.store %l_new, %l_i[%r] : memref<{BR}xf32>
-
-          // 重标定旧输出 O_i = O_i * alpha + P_ij @ V_j
-          scf.for %d = %c0 to %cD step %c1 {{
-            %o_old = memref.load %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
-            %o_rescaled = arith.mulf %o_old, %alpha : f32
-            %o_new = scf.for %c = %c0 to %cBc step %c1 iter_args(%acc = %o_rescaled) -> (f32) {{
-              %gj = arith.addi %j0, %c : index
-              %pv = memref.load %s_tile[%r, %c] : memref<{BR}x{BC}xf32>
-              %vv = memref.load %V[%gj, %d] : memref<{SEQ}x{DIM}xf32>
-              %prod = arith.mulf %pv, %vv : f32
-              %na = arith.addf %acc, %prod : f32
-              scf.yield %na : f32
-            }}
-            memref.store %o_new, %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
-          }}
-        }}
-      }}
-
-      // 3) 仅在所有 K/V 块流完后归一化一次并写回 GM Out
-      scf.for %r = %c0 to %cBr step %c1 {{
-        %gi = arith.addi %i0, %r : index
-        %denom = memref.load %l_i[%r] : memref<{BR}xf32>
-        scf.for %d = %c0 to %cD step %c1 {{
-          %ov = memref.load %o_tile[%r, %d] : memref<{BR}x{DIM}xf32>
-          %norm = arith.divf %ov, %denom : f32
-          memref.store %norm, %O[%gi, %d] : memref<{SEQ}x{DIM}xf32>
-        }}
-      }}
-    }}
-
-    return
-  }}
-}}
-"""
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--out-dir", type=Path, required=True)
-    args = parser.parse_args()
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-    p1 = args.out_dir / "01_naive_attention.mlir"
-    p2 = args.out_dir / "02_flash_attention.mlir"
-    p1.write_text(gen_naive_attention(), encoding="utf-8")
-    p2.write_text(gen_flash_attention(), encoding="utf-8")
-    print(f"[attention_mlir] wrote {p1.name} ({len(p1.read_text().splitlines())} lines), {p2.name} ({len(p2.read_text().splitlines())} lines)")
-
-
-if __name__ == "__main__":
-    main()
+	rm -rf build $(ART)
 ```
 
 ---
@@ -369,8 +245,8 @@ def main() -> None:
         ).squeeze(0).squeeze(0).numpy().astype(np.float32)
 
     qm, km, vm = to_memref(Q), to_memref(K), to_memref(V)
-    fn_naive = load_fn(args.naive_so, "_mlir_ciface_naive_attention")
-    fn_flash = load_fn(args.flash_so, "_mlir_ciface_flash_attention")
+    fn_naive = load_fn(args.naive_so, "_mlir_ciface_attention")
+    fn_flash = load_fn(args.flash_so, "_mlir_ciface_attention")
 
     t_naive = bench(fn_naive, qm, km, vm, to_memref(O_naive))
     t_flash = bench(fn_flash, qm, km, vm, to_memref(O_flash))
@@ -397,4 +273,416 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+```
+
+---
+
+## `include/Flash/FlashDialect.h` [#include-flash-flashdialect-h]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/include/Flash/FlashDialect.h`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/include/Flash/FlashDialect.h)
+
+```cpp
+#ifndef FLASH_DIALECT_H
+#define FLASH_DIALECT_H
+
+#include "mlir/Bytecode/BytecodeOpInterface.h"
+#include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/Dialect.h"
+#include "mlir/IR/OpDefinition.h"
+
+#include "Flash/FlashDialect.h.inc"
+
+#define GET_OP_CLASSES
+#include "Flash/FlashOps.h.inc"
+
+#endif // FLASH_DIALECT_H
+```
+
+---
+
+## `include/Flash/FlashOps.td` [#include-flash-flashops-td]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/include/Flash/FlashOps.td`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/include/Flash/FlashOps.td)
+
+```llvm
+#ifndef FLASH_OPS_TD
+#define FLASH_OPS_TD
+
+include "mlir/IR/OpBase.td"
+
+def Flash_Dialect : Dialect {
+  let name = "flash";
+  let summary = "High-level Attention dialect for automatic Naive vs FlashAttention lowering";
+  let cppNamespace = "::mlir::flash";
+}
+
+def Flash_AttentionOp : Op<Flash_Dialect, "attention"> {
+  let summary = "High-level Scaled Dot-Product Attention: O = softmax(Q @ K^T * scale) @ V";
+  let arguments = (ins
+    AnyMemRef:$query,
+    AnyMemRef:$key,
+    AnyMemRef:$value,
+    AnyMemRef:$output,
+    I64Attr:$br,
+    I64Attr:$bc,
+    F32Attr:$scale
+  );
+  let assemblyFormat = "$query `,` $key `,` $value `,` $output attr-dict `:` type($query) `,` type($key) `,` type($value) `,` type($output)";
+}
+
+#endif // FLASH_OPS_TD
+```
+
+---
+
+## `lib/FlashDialect.cpp` [#lib-flashdialect-cpp]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/lib/FlashDialect.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/lib/FlashDialect.cpp)
+
+```cpp
+#include "Flash/FlashDialect.h"
+#include "mlir/IR/Builders.h"
+
+using namespace mlir;
+using namespace mlir::flash;
+
+#include "Flash/FlashDialect.cpp.inc"
+
+#define GET_OP_CLASSES
+#include "Flash/FlashOps.cpp.inc"
+
+void FlashDialect::initialize() {
+  addOperations<
+#define GET_OP_LIST
+#include "Flash/FlashOps.cpp.inc"
+      >();
+}
+```
+
+---
+
+## `lib/LowerAttentionPass.cpp` [#lib-lowerattentionpass-cpp]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/lib/LowerAttentionPass.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/lib/LowerAttentionPass.cpp)
+
+```cpp
+#include "Flash/FlashDialect.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+using namespace mlir::flash;
+
+namespace {
+
+/// C++ Pass 1：自动将高层 flash.attention 降级为 Naive Attention（物化 SxS 中间缓冲）
+struct LowerAttentionNaivePass
+    : public PassWrapper<LowerAttentionNaivePass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerAttentionNaivePass)
+
+  StringRef getArgument() const final { return "lower-attention-naive"; }
+  StringRef getDescription() const final {
+    return "Automatically lower flash.attention to Naive O(S^2) attention";
+  }
+
+  void getDependentDialects(DialectRegistry &r) const override {
+    r.insert<arith::ArithDialect, memref::MemRefDialect, scf::SCFDialect,
+             math::MathDialect>();
+  }
+
+  void runOnOperation() override {
+    SmallVector<AttentionOp> ops;
+    getOperation().walk([&](AttentionOp op) { ops.push_back(op); });
+    OpBuilder b(getOperation().getContext());
+
+    for (AttentionOp op : ops) {
+      Location loc = op.getLoc();
+      b.setInsertionPoint(op);
+      Value Q = op.getQuery(), K = op.getKey(), V = op.getValue(),
+            O = op.getOutput();
+      auto qTy = cast<MemRefType>(Q.getType());
+      int64_t S = qTy.getDimSize(0), D = qTy.getDimSize(1);
+      auto f32 = b.getF32Type();
+      auto ssTy = MemRefType::get({S, S}, f32);
+
+      Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+      Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+      Value cS = b.create<arith::ConstantIndexOp>(loc, S);
+      Value cD = b.create<arith::ConstantIndexOp>(loc, D);
+      Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
+      Value negInf = b.create<arith::ConstantOp>(
+          loc, b.getF32FloatAttr(-3.40282347e+38f));
+      Value scale = b.create<arith::ConstantOp>(loc, op.getScaleAttr());
+
+      Value scores = b.create<memref::AllocOp>(loc, ssTy);
+      Value probs = b.create<memref::AllocOp>(loc, ssTy);
+
+      // 1) scores = (Q @ K^T) * scale
+      auto sI = b.create<scf::ForOp>(loc, c0, cS, c1);
+      b.setInsertionPointToStart(sI.getBody());
+      auto sJ = b.create<scf::ForOp>(loc, c0, cS, c1);
+      b.setInsertionPointToStart(sJ.getBody());
+      auto dot = b.create<scf::ForOp>(
+          loc, c0, cD, c1, ValueRange{zero},
+          [&](OpBuilder &nb, Location nloc, Value d, ValueRange args) {
+            Value qv = nb.create<memref::LoadOp>(nloc, Q, ValueRange{sI.getInductionVar(), d});
+            Value kv = nb.create<memref::LoadOp>(nloc, K, ValueRange{sJ.getInductionVar(), d});
+            Value ns = nb.create<arith::AddFOp>(nloc, args[0], nb.create<arith::MulFOp>(nloc, qv, kv));
+            nb.create<scf::YieldOp>(nloc, ValueRange{ns});
+          });
+      b.create<memref::StoreOp>(loc, b.create<arith::MulFOp>(loc, dot.getResult(0), scale),
+                                scores, ValueRange{sI.getInductionVar(), sJ.getInductionVar()});
+      b.setInsertionPointAfter(sI);
+
+      // 2) Safe Softmax (3 passes per row)
+      auto rI = b.create<scf::ForOp>(loc, c0, cS, c1);
+      b.setInsertionPointToStart(rI.getBody());
+      auto rMax = b.create<scf::ForOp>(
+          loc, c0, cS, c1, ValueRange{negInf},
+          [&](OpBuilder &nb, Location nloc, Value j, ValueRange args) {
+            Value sv = nb.create<memref::LoadOp>(nloc, scores, ValueRange{rI.getInductionVar(), j});
+            Value nm = nb.create<arith::MaximumFOp>(nloc, args[0], sv);
+            nb.create<scf::YieldOp>(nloc, ValueRange{nm});
+          });
+      auto rSum = b.create<scf::ForOp>(
+          loc, c0, cS, c1, ValueRange{zero},
+          [&](OpBuilder &nb, Location nloc, Value j, ValueRange args) {
+            Value sv = nb.create<memref::LoadOp>(nloc, scores, ValueRange{rI.getInductionVar(), j});
+            Value e = nb.create<math::ExpOp>(nloc, nb.create<arith::SubFOp>(nloc, sv, rMax.getResult(0)));
+            nb.create<memref::StoreOp>(nloc, e, probs, ValueRange{rI.getInductionVar(), j});
+            Value ne = nb.create<arith::AddFOp>(nloc, args[0], e);
+            nb.create<scf::YieldOp>(nloc, ValueRange{ne});
+          });
+      auto rNorm = b.create<scf::ForOp>(loc, c0, cS, c1);
+      b.setInsertionPointToStart(rNorm.getBody());
+      Value e = b.create<memref::LoadOp>(loc, probs, ValueRange{rI.getInductionVar(), rNorm.getInductionVar()});
+      b.create<memref::StoreOp>(loc, b.create<arith::DivFOp>(loc, e, rSum.getResult(0)),
+                                probs, ValueRange{rI.getInductionVar(), rNorm.getInductionVar()});
+      b.setInsertionPointAfter(rI);
+
+      // 3) O = probs @ V
+      auto oI = b.create<scf::ForOp>(loc, c0, cS, c1);
+      b.setInsertionPointToStart(oI.getBody());
+      auto oD = b.create<scf::ForOp>(loc, c0, cD, c1);
+      b.setInsertionPointToStart(oD.getBody());
+      auto pv = b.create<scf::ForOp>(
+          loc, c0, cS, c1, ValueRange{zero},
+          [&](OpBuilder &nb, Location nloc, Value j, ValueRange args) {
+            Value p = nb.create<memref::LoadOp>(nloc, probs, ValueRange{oI.getInductionVar(), j});
+            Value v = nb.create<memref::LoadOp>(nloc, V, ValueRange{j, oD.getInductionVar()});
+            Value ns = nb.create<arith::AddFOp>(nloc, args[0], nb.create<arith::MulFOp>(nloc, p, v));
+            nb.create<scf::YieldOp>(nloc, ValueRange{ns});
+          });
+      b.create<memref::StoreOp>(loc, pv.getResult(0), O, ValueRange{oI.getInductionVar(), oD.getInductionVar()});
+      b.setInsertionPointAfter(oI);
+
+      b.create<memref::DeallocOp>(loc, scores);
+      b.create<memref::DeallocOp>(loc, probs);
+      op.erase();
+      llvm::errs() << "[lower-attention-naive] lowered flash.attention (" << S
+                   << "x" << D << ") -> O(S^2) = " << (2 * S * S * 4 / 1024.0)
+                   << " KiB temp buffers\n";
+    }
+  }
+};
+
+/// C++ Pass 2：自动将同一个高层 flash.attention 降级为分块 Online Softmax (FlashAttention)!
+struct LowerAttentionFlashPass
+    : public PassWrapper<LowerAttentionFlashPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerAttentionFlashPass)
+
+  StringRef getArgument() const final { return "lower-attention-flash"; }
+  StringRef getDescription() const final {
+    return "Automatically lower flash.attention to tiled Online Softmax FlashAttention";
+  }
+
+  void getDependentDialects(DialectRegistry &r) const override {
+    r.insert<arith::ArithDialect, memref::MemRefDialect, scf::SCFDialect,
+             math::MathDialect>();
+  }
+
+  void runOnOperation() override {
+    SmallVector<AttentionOp> ops;
+    getOperation().walk([&](AttentionOp op) { ops.push_back(op); });
+    OpBuilder b(getOperation().getContext());
+
+    for (AttentionOp op : ops) {
+      Location loc = op.getLoc();
+      b.setInsertionPoint(op);
+      Value Q = op.getQuery(), K = op.getKey(), V = op.getValue(),
+            O = op.getOutput();
+      auto qTy = cast<MemRefType>(Q.getType());
+      int64_t S = qTy.getDimSize(0), D = qTy.getDimSize(1);
+      int64_t Br = op.getBr(), Bc = op.getBc();
+      auto f32 = b.getF32Type();
+
+      Value c0 = b.create<arith::ConstantIndexOp>(loc, 0);
+      Value c1 = b.create<arith::ConstantIndexOp>(loc, 1);
+      Value cS = b.create<arith::ConstantIndexOp>(loc, S);
+      Value cD = b.create<arith::ConstantIndexOp>(loc, D);
+      Value cBr = b.create<arith::ConstantIndexOp>(loc, Br);
+      Value cBc = b.create<arith::ConstantIndexOp>(loc, Bc);
+      Value zero = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(0.0f));
+      Value negInf = b.create<arith::ConstantOp>(
+          loc, b.getF32FloatAttr(-3.40282347e+38f));
+      Value scale = b.create<arith::ConstantOp>(loc, op.getScaleAttr());
+
+      Value sTile = b.create<memref::AllocaOp>(loc, MemRefType::get({Br, Bc}, f32));
+      Value mVec = b.create<memref::AllocaOp>(loc, MemRefType::get({Br}, f32));
+      Value lVec = b.create<memref::AllocaOp>(loc, MemRefType::get({Br}, f32));
+      Value oTile = b.create<memref::AllocaOp>(loc, MemRefType::get({Br, D}, f32));
+
+      auto loopI0 = b.create<scf::ForOp>(loc, c0, cS, cBr);
+      b.setInsertionPointToStart(loopI0.getBody());
+      Value i0 = loopI0.getInductionVar();
+
+      // Init state
+      auto initR = b.create<scf::ForOp>(loc, c0, cBr, c1);
+      b.setInsertionPointToStart(initR.getBody());
+      Value ir = initR.getInductionVar();
+      b.create<memref::StoreOp>(loc, negInf, mVec, ValueRange{ir});
+      b.create<memref::StoreOp>(loc, zero, lVec, ValueRange{ir});
+      auto initD = b.create<scf::ForOp>(loc, c0, cD, c1);
+      b.setInsertionPointToStart(initD.getBody());
+      b.create<memref::StoreOp>(loc, zero, oTile, ValueRange{ir, initD.getInductionVar()});
+      b.setInsertionPointAfter(initR);
+
+      // Stream over K/V tiles
+      auto loopJ0 = b.create<scf::ForOp>(loc, c0, cS, cBc);
+      b.setInsertionPointToStart(loopJ0.getBody());
+      Value j0 = loopJ0.getInductionVar();
+
+      // 1) sTile = (Q_i @ K_j^T) * scale
+      auto sr = b.create<scf::ForOp>(loc, c0, cBr, c1);
+      b.setInsertionPointToStart(sr.getBody());
+      Value gi = b.create<arith::AddIOp>(loc, i0, sr.getInductionVar());
+      auto sc = b.create<scf::ForOp>(loc, c0, cBc, c1);
+      b.setInsertionPointToStart(sc.getBody());
+      Value gj = b.create<arith::AddIOp>(loc, j0, sc.getInductionVar());
+      auto dot = b.create<scf::ForOp>(
+          loc, c0, cD, c1, ValueRange{zero},
+          [&](OpBuilder &nb, Location nloc, Value d, ValueRange args) {
+            Value qv = nb.create<memref::LoadOp>(nloc, Q, ValueRange{gi, d});
+            Value kv = nb.create<memref::LoadOp>(nloc, K, ValueRange{gj, d});
+            Value ns = nb.create<arith::AddFOp>(nloc, args[0], nb.create<arith::MulFOp>(nloc, qv, kv));
+            nb.create<scf::YieldOp>(nloc, ValueRange{ns});
+          });
+      b.create<memref::StoreOp>(loc, b.create<arith::MulFOp>(loc, dot.getResult(0), scale),
+                                sTile, ValueRange{sr.getInductionVar(), sc.getInductionVar()});
+      b.setInsertionPointAfter(sr);
+
+      // 2) Online Softmax update
+      auto ur = b.create<scf::ForOp>(loc, c0, cBr, c1);
+      b.setInsertionPointToStart(ur.getBody());
+      Value r = ur.getInductionVar();
+      Value mOld = b.create<memref::LoadOp>(loc, mVec, ValueRange{r});
+      Value lOld = b.create<memref::LoadOp>(loc, lVec, ValueRange{r});
+      auto mNewOp = b.create<scf::ForOp>(
+          loc, c0, cBc, c1, ValueRange{mOld},
+          [&](OpBuilder &nb, Location nloc, Value c, ValueRange args) {
+            Value sv = nb.create<memref::LoadOp>(nloc, sTile, ValueRange{r, c});
+            Value nm = nb.create<arith::MaximumFOp>(nloc, args[0], sv);
+            nb.create<scf::YieldOp>(nloc, ValueRange{nm});
+          });
+      Value mNew = mNewOp.getResult(0);
+      Value alpha = b.create<math::ExpOp>(loc, b.create<arith::SubFOp>(loc, mOld, mNew));
+      auto lIjOp = b.create<scf::ForOp>(
+          loc, c0, cBc, c1, ValueRange{zero},
+          [&](OpBuilder &nb, Location nloc, Value c, ValueRange args) {
+            Value sv = nb.create<memref::LoadOp>(nloc, sTile, ValueRange{r, c});
+            Value p = nb.create<math::ExpOp>(nloc, nb.create<arith::SubFOp>(nloc, sv, mNew));
+            nb.create<memref::StoreOp>(nloc, p, sTile, ValueRange{r, c});
+            Value np = nb.create<arith::AddFOp>(nloc, args[0], p);
+            nb.create<scf::YieldOp>(nloc, ValueRange{np});
+          });
+      Value lNew = b.create<arith::AddFOp>(loc, b.create<arith::MulFOp>(loc, lOld, alpha), lIjOp.getResult(0));
+      b.create<memref::StoreOp>(loc, mNew, mVec, ValueRange{r});
+      b.create<memref::StoreOp>(loc, lNew, lVec, ValueRange{r});
+
+      auto od = b.create<scf::ForOp>(loc, c0, cD, c1);
+      b.setInsertionPointToStart(od.getBody());
+      Value d = od.getInductionVar();
+      Value oRescaled = b.create<arith::MulFOp>(
+          loc, b.create<memref::LoadOp>(loc, oTile, ValueRange{r, d}), alpha);
+      auto oAcc = b.create<scf::ForOp>(
+          loc, c0, cBc, c1, ValueRange{oRescaled},
+          [&](OpBuilder &nb, Location nloc, Value c, ValueRange args) {
+            Value gcj = nb.create<arith::AddIOp>(nloc, j0, c);
+            Value p = nb.create<memref::LoadOp>(nloc, sTile, ValueRange{r, c});
+            Value v = nb.create<memref::LoadOp>(nloc, V, ValueRange{gcj, d});
+            Value ns = nb.create<arith::AddFOp>(nloc, args[0], nb.create<arith::MulFOp>(nloc, p, v));
+            nb.create<scf::YieldOp>(nloc, ValueRange{ns});
+          });
+      b.create<memref::StoreOp>(loc, oAcc.getResult(0), oTile, ValueRange{r, d});
+      b.setInsertionPointAfter(loopJ0);
+
+      // 3) Final normalize & store once to GM Out
+      auto nr = b.create<scf::ForOp>(loc, c0, cBr, c1);
+      b.setInsertionPointToStart(nr.getBody());
+      Value nri = nr.getInductionVar();
+      Value ngi = b.create<arith::AddIOp>(loc, i0, nri);
+      Value denom = b.create<memref::LoadOp>(loc, lVec, ValueRange{nri});
+      auto nd = b.create<scf::ForOp>(loc, c0, cD, c1);
+      b.setInsertionPointToStart(nd.getBody());
+      Value ov = b.create<memref::LoadOp>(loc, oTile, ValueRange{nri, nd.getInductionVar()});
+      b.create<memref::StoreOp>(loc, b.create<arith::DivFOp>(loc, ov, denom),
+                                O, ValueRange{ngi, nd.getInductionVar()});
+
+      op.erase();
+      double kib = ((Br * Bc + 2 * Br + Br * D) * 4) / 1024.0;
+      llvm::errs() << "[lower-attention-flash] lowered flash.attention (" << S
+                   << "x" << D << ", Br=" << Br << ", Bc=" << Bc
+                   << ") -> on-chip tile = " << kib << " KiB\n";
+    }
+  }
+};
+
+} // namespace
+
+namespace mlir::flash {
+void registerFlashPasses() {
+  PassRegistration<LowerAttentionNaivePass>();
+  PassRegistration<LowerAttentionFlashPass>();
+}
+} // namespace mlir::flash
+```
+
+---
+
+## `tools/mini-flash-opt.cpp` [#tools-mini-flash-opt-cpp]
+
+GitHub 原文件：[`labs/03-mini-flash-attention/tools/mini-flash-opt.cpp`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/03-mini-flash-attention/tools/mini-flash-opt.cpp)
+
+```cpp
+#include "Flash/FlashDialect.h"
+
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Math/IR/Math.h"
+#include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/IR/DialectRegistry.h"
+#include "mlir/Tools/mlir-opt/MlirOptMain.h"
+
+namespace mlir::flash {
+void registerFlashPasses();
+}
+
+int main(int argc, char **argv) {
+  mlir::DialectRegistry registry;
+  registry.insert<mlir::flash::FlashDialect, mlir::func::FuncDialect,
+                  mlir::arith::ArithDialect, mlir::memref::MemRefDialect,
+                  mlir::scf::SCFDialect, mlir::math::MathDialect>();
+  mlir::flash::registerFlashPasses();
+  return mlir::asMainReturnCode(
+      mlir::MlirOptMain(argc, argv, "Mini FlashAttention Compiler\n", registry));
+}
 ```

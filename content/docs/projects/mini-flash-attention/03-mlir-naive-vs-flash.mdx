@@ -1,146 +1,64 @@
 ---
-title: "03 MLIR 实现对比：Naive vs Flash"
-description: "完整阅读 108 行可编译 02_flash_attention.mlir，逐段拆解 scf.for + iter_args + memref.alloca。"
+title: "03 TableGen flash.attention 与 C++ 自动降级"
+description: "用 TableGen 定义 flash.attention，并由两个 C++ Pass 自动展开为 Naive 与 Online Softmax。"
 ---
 
-## 1. 一句话目标 & 解决什么痛点
-
-把第 02 课的 Online Softmax 蓝本直接落成**真实可编译的 MLIR 19 IR**（`labs/03-mini-flash-attention/artifacts/02_flash_attention.mlir`），亲眼对比：
-- **Naive 版**：`memref.alloc() : memref<256x256xf32>` × 2（`512 KiB`）；
-- **Flash 版**：`memref.alloca()` 仅 `12.25 KiB`，全程无 `256×256` 中间矩阵！
-
-## 2. 完整 FlashAttention MLIR 源码（`02_flash_attention.mlir`，108 行）
+## 1. TableGen 定义（`include/Flash/FlashOps.td`）
 
 ```llvm
-// FlashAttention (Online Softmax): zero SxS global matrix! Only 32x32 (4 KiB) score tile!
-module {
-  func.func @flash_attention(%Q: memref<256x64xf32>, %K: memref<256x64xf32>, %V: memref<256x64xf32>, %O: memref<256x64xf32>) attributes {llvm.emit_c_interface} {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %cS = arith.constant 256 : index
-    %cD = arith.constant 64 : index
-    %cBr = arith.constant 32 : index
-    %cBc = arith.constant 32 : index
-    %zero = arith.constant 0.0 : f32
-    %neg_inf = arith.constant -3.40282347e+38 : f32
-    %scale = arith.constant 0.12500000 : f32
+#ifndef FLASH_OPS_TD
+#define FLASH_OPS_TD
 
-    // O(Br * Bc) 片上暂存：4 KiB 分数块 + 128B m_i + 128B l_i + 8 KiB O_tile = 12.25 KiB
-    %s_tile = memref.alloca() : memref<32x32xf32>
-    %m_i = memref.alloca() : memref<32xf32>
-    %l_i = memref.alloca() : memref<32xf32>
-    %o_tile = memref.alloca() : memref<32x64xf32>
+include "mlir/IR/OpBase.td"
 
-    scf.for %i0 = %c0 to %cS step %cBr {
-      // 初始化 Online Softmax 状态 (m_i = -inf, l_i = 0, o_tile = 0)
-      scf.for %r = %c0 to %cBr step %c1 {
-        memref.store %neg_inf, %m_i[%r] : memref<32xf32>
-        memref.store %zero, %l_i[%r] : memref<32xf32>
-        scf.for %d = %c0 to %cD step %c1 {
-          memref.store %zero, %o_tile[%r, %d] : memref<32x64xf32>
-        }
-      }
-
-      // 流式遍历 K/V 块（j0 = 0, 32, 64, ..., 224）
-      scf.for %j0 = %c0 to %cS step %cBc {
-        // 1) AIC-like: 计算当前 Br x Bc 分数块 S_ij = (Q_i @ K_j^T) * scale
-        scf.for %r = %c0 to %cBr step %c1 {
-          %gi = arith.addi %i0, %r : index
-          scf.for %c = %c0 to %cBc step %c1 {
-            %gj = arith.addi %j0, %c : index
-            %acc = scf.for %d = %c0 to %cD step %c1 iter_args(%sum = %zero) -> (f32) {
-              %qv = memref.load %Q[%gi, %d] : memref<256x64xf32>
-              %kv = memref.load %K[%gj, %d] : memref<256x64xf32>
-              %p = arith.mulf %qv, %kv : f32
-              %ns = arith.addf %sum, %p : f32
-              scf.yield %ns : f32
-            }
-            %sc = arith.mulf %acc, %scale : f32
-            memref.store %sc, %s_tile[%r, %c] : memref<32x32xf32>
-          }
-        }
-
-        // 2) AIV-like: Online Softmax 更新 m_new, alpha, l_new 并重标定 O_tile
-        scf.for %r = %c0 to %cBr step %c1 {
-          %m_old = memref.load %m_i[%r] : memref<32xf32>
-          %l_old = memref.load %l_i[%r] : memref<32xf32>
-
-          %m_new = scf.for %c = %c0 to %cBc step %c1 iter_args(%m = %m_old) -> (f32) {
-            %sv = memref.load %s_tile[%r, %c] : memref<32x32xf32>
-            %nm = arith.maximumf %m, %sv : f32
-            scf.yield %nm : f32
-          }
-
-          %m_diff = arith.subf %m_old, %m_new : f32
-          %alpha = math.exp %m_diff : f32
-
-          %l_ij = scf.for %c = %c0 to %cBc step %c1 iter_args(%s = %zero) -> (f32) {
-            %sv = memref.load %s_tile[%r, %c] : memref<32x32xf32>
-            %d_val = arith.subf %sv, %m_new : f32
-            %p = math.exp %d_val : f32
-            memref.store %p, %s_tile[%r, %c] : memref<32x32xf32>
-            %ns = arith.addf %s, %p : f32
-            scf.yield %ns : f32
-          }
-
-          %l_scaled = arith.mulf %l_old, %alpha : f32
-          %l_new = arith.addf %l_scaled, %l_ij : f32
-          memref.store %m_new, %m_i[%r] : memref<32xf32>
-          memref.store %l_new, %l_i[%r] : memref<32xf32>
-
-          // 重标定旧输出 O_i = O_i * alpha + P_ij @ V_j
-          scf.for %d = %c0 to %cD step %c1 {
-            %o_old = memref.load %o_tile[%r, %d] : memref<32x64xf32>
-            %o_rescaled = arith.mulf %o_old, %alpha : f32
-            %o_new = scf.for %c = %c0 to %cBc step %c1 iter_args(%acc = %o_rescaled) -> (f32) {
-              %gj = arith.addi %j0, %c : index
-              %pv = memref.load %s_tile[%r, %c] : memref<32x32xf32>
-              %vv = memref.load %V[%gj, %d] : memref<256x64xf32>
-              %prod = arith.mulf %pv, %vv : f32
-              %na = arith.addf %acc, %prod : f32
-              scf.yield %na : f32
-            }
-            memref.store %o_new, %o_tile[%r, %d] : memref<32x64xf32>
-          }
-        }
-      }
-
-      // 3) 仅在所有 K/V 块流完后归一化一次并写回 GM Out
-      scf.for %r = %c0 to %cBr step %c1 {
-        %gi = arith.addi %i0, %r : index
-        %denom = memref.load %l_i[%r] : memref<32xf32>
-        scf.for %d = %c0 to %cD step %c1 {
-          %ov = memref.load %o_tile[%r, %d] : memref<32x64xf32>
-          %norm = arith.divf %ov, %denom : f32
-          memref.store %norm, %O[%gi, %d] : memref<256x64xf32>
-        }
-      }
-    }
-
-    return
-  }
+def Flash_Dialect : Dialect {
+  let name = "flash";
+  let summary = "High-level Attention dialect for automatic Naive vs FlashAttention lowering";
+  let cppNamespace = "::mlir::flash";
 }
+
+def Flash_AttentionOp : Op<Flash_Dialect, "attention"> {
+  let summary = "High-level Scaled Dot-Product Attention: O = softmax(Q @ K^T * scale) @ V";
+  let arguments = (ins
+    AnyMemRef:$query,
+    AnyMemRef:$key,
+    AnyMemRef:$value,
+    AnyMemRef:$output,
+    I64Attr:$br,
+    I64Attr:$bc,
+    F32Attr:$scale
+  );
+  let assemblyFormat = "$query `,` $key `,` $value `,` $output attr-dict `:` type($query) `,` type($key) `,` type($value) `,` type($output)";
+}
+
+#endif // FLASH_OPS_TD
 ```
 
-## 3. 逐段导读（4 个关键 MLIR 技巧）
+## 2. 同一份输入 → 两个 C++ Pass 自动降级
 
-1. **栈上静态小缓冲**：`%s_tile`（`4 KiB`）+ `%m_i`（`128 B`）+ `%l_i`（`128 B`）+ `%o_tile`（`8 KiB`）= **`12.25 KiB`**，零 `malloc/free`；
-2. **`scf.for ... iter_args` 跨迭代归约**：内层求点积、求 `m_new`、求 `l_ij` 以及累加 `o_new` 全部直接用 SSA 寄存器传递状态，不反复读写内存；
-3. **原地覆写 `%s_tile`**：`exp(s_tile - m_new)` 直接写回 `%s_tile[r, c]`，连 `probs` 缓冲都省了！
-4. **单次归一化写回**：只有在最内层 `j0` 循环**全部流完**之后，才除一次 `%denom = %l_i[%r]` 并写回全局 `%O`。
+```bash
+build/mini-flash-opt 01_high_level_attention.mlir --lower-attention-naive > artifacts/01_naive_attention.mlir
+build/mini-flash-opt 01_high_level_attention.mlir --lower-attention-flash > artifacts/02_flash_attention.mlir
+```
+
+终端日志：
+```text
+[lower-attention-naive] lowered flash.attention (256x64) -> O(S^2) = 5.120000e+02 KiB temp buffers
+[lower-attention-flash] lowered flash.attention (256x64, Br=32, Bc=32) -> on-chip tile = 1.225000e+01 KiB
+```
+
+完整 `LowerAttentionPass.cpp`（260 行）请见 **[完整源码实验室](/docs/projects/mini-flash-attention/examples)**。
 
 ---
 
 ## 动手练习
 
-1. `scf.for ... iter_args(%sum = %zero) -> (f32)` 结尾必须配哪一条指令来把本轮的新值交给下一轮？
-2. 为什么我们在 FlashAttention 里用 `memref.alloca()` 而不是 `memref.alloc()`？
+1. 在 `01_high_level_attention.mlir` 中把 `br = 32, bc = 32` 改成 `br = 64, bc = 64`，重新运行 `make lower`，观察 `[lower-attention-flash]` 打印的片上缓存大小变为多少 KiB？
 
 <Accordions>
 <Accordion title="点击查看参考答案">
 
-- **练习 1**：必须配 **`scf.yield %ns : f32`**（数量与类型都要和 `iter_args` 一一对应），它本质上是循环回边的 SSA `φ` 节点传递。
-- **练习 2**：`memref.alloca()` 在函数栈帧上分配固定大小（`12.25 KiB`）的片上临时空间，函数返回自动回收、**零 `malloc`/`free` 调用开销**，且极易常驻 CPU L1d 缓存（在 NPU 上则对应片上 UB/SRAM 固定静态分配）。
+- `((64×64) + 2×64 + (64×64)) × 4 B / 1024 = 32.50 KiB`，完全无需改 C++ Pass 或重新编译 `mini-flash-opt`！
 
 </Accordion>
 </Accordions>

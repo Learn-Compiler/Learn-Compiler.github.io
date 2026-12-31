@@ -65,8 +65,8 @@ def main() -> None:
         ).squeeze(0).squeeze(0).numpy().astype(np.float32)
 
     qm, km, vm = to_memref(Q), to_memref(K), to_memref(V)
-    fn_naive = load_fn(args.naive_so, "_mlir_ciface_naive_attention")
-    fn_flash = load_fn(args.flash_so, "_mlir_ciface_flash_attention")
+    fn_naive = load_fn(args.naive_so, "_mlir_ciface_attention")
+    fn_flash = load_fn(args.flash_so, "_mlir_ciface_attention")
 
     t_naive = bench(fn_naive, qm, km, vm, to_memref(O_naive))
     t_flash = bench(fn_flash, qm, km, vm, to_memref(O_flash))

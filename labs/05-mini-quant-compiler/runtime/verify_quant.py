@@ -1,4 +1,4 @@
-"""对比 lib_fp32.so 与 lib_int8.so 的权重体积、余弦相似度、最大误差与真实 CPU 延迟。"""
+"""验证两份由纯高层 FP32 Linalg 自动降级的 .so（FP32 基线 vs 自动插入 quant QDQ 后降级的 INT8）。"""
 from __future__ import annotations
 import ctypes
 import time
@@ -6,11 +6,11 @@ from pathlib import Path
 import numpy as np
 
 
-def make_memref_2d(ctype):
+def make_mr2d():
     class MR2D(ctypes.Structure):
         _fields_ = [
-            ("allocated", ctypes.POINTER(ctype)),
-            ("aligned", ctypes.POINTER(ctype)),
+            ("allocated", ctypes.POINTER(ctypes.c_float)),
+            ("aligned", ctypes.POINTER(ctypes.c_float)),
             ("offset", ctypes.c_int64),
             ("sizes", ctypes.c_int64 * 2),
             ("strides", ctypes.c_int64 * 2),
@@ -18,11 +18,11 @@ def make_memref_2d(ctype):
     return MR2D
 
 
-def make_memref_1d(ctype):
+def make_mr1d():
     class MR1D(ctypes.Structure):
         _fields_ = [
-            ("allocated", ctypes.POINTER(ctype)),
-            ("aligned", ctypes.POINTER(ctype)),
+            ("allocated", ctypes.POINTER(ctypes.c_float)),
+            ("aligned", ctypes.POINTER(ctypes.c_float)),
             ("offset", ctypes.c_int64),
             ("sizes", ctypes.c_int64 * 1),
             ("strides", ctypes.c_int64 * 1),
@@ -30,19 +30,18 @@ def make_memref_1d(ctype):
     return MR1D
 
 
-MR2DF32 = make_memref_2d(ctypes.c_float)
-MR2DI8 = make_memref_2d(ctypes.c_int8)
-MR1DF32 = make_memref_1d(ctypes.c_float)
+MR2D = make_mr2d()
+MR1D = make_mr1d()
 
 
-def to_2d(arr: np.ndarray, cls, ctype):
-    ptr = arr.ctypes.data_as(ctypes.POINTER(ctype))
-    return cls(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
-
-
-def to_1d(arr: np.ndarray):
+def to_2d(arr: np.ndarray) -> MR2D:
     ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    return MR1DF32(ptr, ptr, 0, (ctypes.c_int64 * 1)(arr.shape[0]), (ctypes.c_int64 * 1)(1))
+    return MR2D(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
+
+
+def to_1d(arr: np.ndarray) -> MR1D:
+    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+    return MR1D(ptr, ptr, 0, (ctypes.c_int64 * 1)(arr.shape[0]), (ctypes.c_int64 * 1)(1))
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -50,73 +49,71 @@ def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
 
 
-def bench(fn, args, warmup=5, iters=30) -> float:
-    refs = [ctypes.byref(a) for a in args]
+def call_and_bench(so_path: Path, args, libc_free, warmup=3, iters=20):
+    lib = ctypes.CDLL(str(so_path))
+    fn = lib._mlir_ciface_mlp
+    fn.argtypes = [
+        ctypes.POINTER(MR2D), ctypes.POINTER(MR2D), ctypes.POINTER(MR2D),
+        ctypes.POINTER(MR1D), ctypes.POINTER(MR2D), ctypes.POINTER(MR1D),
+    ]
+    fn.restype = None
+
+    def invoke():
+        out_d = MR2D()
+        fn(ctypes.byref(out_d), *[ctypes.byref(a) for a in args])
+        return out_d
+
     for _ in range(warmup):
-        fn(*refs)
+        od = invoke()
+        if od.allocated:
+            libc_free(ctypes.cast(od.allocated, ctypes.c_void_p))
+
     t0 = time.perf_counter()
-    for _ in range(iters):
-        fn(*refs)
+    last_out = None
+    for i in range(iters):
+        od = invoke()
+        if i == iters - 1:
+            r, c = int(od.sizes[0]), int(od.sizes[1])
+            last_out = np.empty((r, c), dtype=np.float32)
+            for rr in range(r):
+                for cc in range(c):
+                    last_out[rr, cc] = od.aligned[od.offset + rr * od.strides[0] + cc * od.strides[1]]
+        if od.allocated:
+            libc_free(ctypes.cast(od.allocated, ctypes.c_void_p))
     t1 = time.perf_counter()
-    return (t1 - t0) * 1000.0 / iters
+    return last_out, (t1 - t0) * 1000.0 / iters
 
 
 def main() -> None:
     art = Path(__file__).resolve().parent.parent / "artifacts"
-    x = np.load(art / "x_test.npy")
-    xq = np.load(art / "x_q.npy")
-    w1 = np.load(art / "w1_fp32.npy")
-    w2 = np.load(art / "w2_fp32.npy")
+    libc = ctypes.CDLL("libc.so.6")
+    libc.free.argtypes = [ctypes.c_void_p]
+
+    x = np.ascontiguousarray(np.load(art / "x_test.npy"))
+    w1 = np.ascontiguousarray(np.load(art / "w1_fp32.npy"))
+    w2 = np.ascontiguousarray(np.load(art / "w2_fp32.npy"))
     w1q = np.load(art / "w1_q.npy")
     w2q = np.load(art / "w2_q.npy")
-    b1 = np.load(art / "b1.npy")
-    b2 = np.load(art / "b2.npy")
+    b1 = np.ascontiguousarray(np.load(art / "b1.npy"))
+    b2 = np.ascontiguousarray(np.load(art / "b2.npy"))
     golden = np.load(art / "golden_fp32.npy")
 
-    y_fp = np.zeros_like(golden)
-    y_i8 = np.zeros_like(golden)
-
-    lib_fp = ctypes.CDLL(str(art / "lib_fp32.so"))
-    fn_fp = lib_fp._mlir_ciface_mlp_fp32
-    fn_fp.argtypes = [
-        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32),
-        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
-    ]
-    fn_fp.restype = None
-
-    lib_i8 = ctypes.CDLL(str(art / "lib_int8.so"))
-    fn_i8 = lib_i8._mlir_ciface_mlp_int8
-    fn_i8.argtypes = [
-        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32),
-        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
-    ]
-    fn_i8.restype = None
-
-    fp_args = [
-        to_2d(x, MR2DF32, ctypes.c_float), to_2d(w1, MR2DF32, ctypes.c_float), to_1d(b1),
-        to_2d(w2, MR2DF32, ctypes.c_float), to_1d(b2), to_2d(y_fp, MR2DF32, ctypes.c_float),
-    ]
-    i8_args = [
-        to_2d(xq, MR2DI8, ctypes.c_int8), to_2d(w1q, MR2DI8, ctypes.c_int8), to_1d(b1),
-        to_2d(w2q, MR2DI8, ctypes.c_int8), to_1d(b2), to_2d(y_i8, MR2DF32, ctypes.c_float),
-    ]
-
-    t_fp = bench(fn_fp, fp_args)
-    t_i8 = bench(fn_i8, i8_args)
+    args = [to_2d(x), to_2d(w1), to_1d(b1), to_2d(w2), to_1d(b2)]
+    y_fp, t_fp = call_and_bench(art / "lib_fp32.so", args, libc.free)
+    y_i8, t_i8 = call_and_bench(art / "lib_int8.so", args, libc.free)
 
     cos_fp = cosine_sim(y_fp, golden)
     cos_i8 = cosine_sim(y_i8, golden)
     err_fp = float(np.max(np.abs(y_fp - golden)))
     err_i8 = float(np.max(np.abs(y_i8 - golden)))
 
-    fp_w_kib = (w1.nbytes + w2.nbytes) / 1024.0
-    i8_w_kib = (w1q.nbytes + w2q.nbytes) / 1024.0
+    fp_kib = (w1.nbytes + w2.nbytes) / 1024.0
+    i8_kib = (w1q.nbytes + w2q.nbytes) / 1024.0
 
-    print("=== FP32 vs INT8 PTQ 量化编译器实测报告 (128->256->64, B=16) ===")
-    print(f"  [FP32] weights = {fp_w_kib:6.2f} KiB | cosine = {cos_fp:.6f} | max_err = {err_fp:.3e} | avg = {t_fp:.3f} ms")
-    print(f"  [INT8] weights = {i8_w_kib:6.2f} KiB | cosine = {cos_i8:.6f} | max_err = {err_i8:.3e} | avg = {t_i8:.3f} ms")
-    print(f"  权重压缩比 : {fp_w_kib / i8_w_kib:.2f}x")
-    print(f"  CPU 耗时比 : {t_fp / t_i8:.2f}x")
+    print("=== 真实 MLIR quant 方言自动 QDQ 量化与自动降级实测 (128->256->64, B=16) ===")
+    print(f"  [FP32 auto] weights={fp_kib:6.2f} KiB | cosine={cos_fp:.6f} | max_err={err_fp:.3e} | avg={t_fp:.3f} ms")
+    print(f"  [INT8 QDQ ] weights={i8_kib:6.2f} KiB | cosine={cos_i8:.6f} | max_err={err_i8:.3e} | avg={t_i8:.3f} ms")
+    print(f"  权重压缩比 : {fp_kib / i8_kib:.2f}x (offline quantized storage)")
     if cos_i8 < 0.995 or err_fp >= 1e-4:
         print("  Result: FAIL")
         raise SystemExit(1)

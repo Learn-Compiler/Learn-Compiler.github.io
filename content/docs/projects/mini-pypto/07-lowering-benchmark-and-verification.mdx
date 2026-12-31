@@ -1,96 +1,53 @@
 ---
-title: "07 降级为原生库、精度对拍与性能复盘"
-description: "把 pypto 方言降级到 LLVM 原生动态库，与 NumPy 精度对拍并客观复盘 12.24x 加速的真实来源。"
+title: "07 pypto → linalg → Transform 自动降级与复盘"
+description: "升级后的真自动降级：pypto-to-linalg 零手写 scf.for，分块与 i-k-j 重排完全交给 Transform Dialect！"
 ---
 
-## 1. 一句话目标 & 解决什么痛点
+## 1. 升级说明：为什么去掉手写 `scf.for`？
 
-前面 3 个 Pass 在 IR 层面把优化讲清楚了；这一课把 **`01_pypto_raw.mlir`（未融合基线）** 和 **`04_double_buffered.mlir`（PyPTO 融合分块版）** 真正编译成两个 x86_64 `.so` 动态库，跑在真实 CPU 上验精度、测耗时！
+升级后的 `lib/PyPTO/ConvertPyPTOToLinalgPass.cpp`（`--pypto-to-linalg`）**只发射高层 `linalg` 算子**（`linalg.fill` + `linalg.matmul` + 融合 `linalg.generic(bias+relu)`），把所有循环分块与重排全部交给外部 **`schedule_tile.mlir`**（MLIR 官方 **Transform Dialect**）和 **`mlir-opt-19 --convert-linalg-to-loops`** 自动完成！
 
----
-
-## 2. 核心概念与直觉
-
-`lib/PyPTO/ConvertPyPTOToStandardPass.cpp`（`--pypto-to-standard`）展示了同一个降级 Pass 如何产生截然不同的机器码：
-- **未融合路径（`lib_unfused.so`）**：保留两份 `256×256` 中间 `memref.alloc()` + 标准 `i-j-k` 矩阵乘 + 独立 `add` / `relu` 循环（结尾自动插入 `memref.dealloc` 避免泄漏）；
-- **融合分块路径（`lib_pypto_fused.so`）**：只分配 **1 块 `64×64`（`16 KiB`）栈上/L1 驻留缓冲 `memref.alloca()`**，按 `64×64×64` 分块执行 `i-k-j` 矩阵乘，紧接着在同一块 Tile 还是热的瞬间就地完成 `bias add + relu`，一次性写回 `Out`！
-
----
-
-## 3. 真实输出（验证证据）
-
-`artifacts/fused_scf.mlir` 核心片段（注意只有 1 个 `memref.alloca() : memref<64x64xf32>`！）：
+## 2. 外部 Transform 调度库（`schedule_tile.mlir`）
 
 ```llvm
-%alloca = memref.alloca() : memref<64x64xf32>
-scf.for %arg4 = %c0 to %c256 step %c64 {
-  scf.for %arg5 = %c0 to %c256_0 step %c64_2 {
-    // 1) 清零 16 KiB 片上 Tile
-    // 2) 分块 K 维矩阵乘 (64x64x64, i-k-j 顺序)
-    scf.for %arg6 = %c0 to %c256_1 step %c64_3 {
-      // ... memref.load A/B/alloca -> mulf + addf -> store alloca
-    }
-    // 3) 原地融合 Bias Add + ReLU + 一次性写回 Out
-    scf.for %arg6 = %c0 to %c64 step %c1 {
-      %0 = arith.addi %arg4, %arg6 : index
-      scf.for %arg7 = %c0 to %c64_2 step %c1 {
-        %1 = arith.addi %arg5, %arg7 : index
-        %2 = memref.load %alloca[%arg6, %arg7] : memref<64x64xf32>
-        %3 = memref.load %arg2[%c0, %1] : memref<1x256xf32>
-        %4 = arith.addf %2, %3 : f32
-        %5 = arith.maximumf %4, %cst : f32
-        memref.store %5, %arg3[%0, %1] : memref<256x256xf32>
-      }
-    }
+// Transform Dialect 外部调度库：对 pypto-to-linalg 产出的 linalg.matmul 自动分块与 i-k-j 重排！
+module attributes {transform.with_named_sequence} {
+  transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
+    %mm = transform.structured.match ops{["linalg.matmul"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+    %tiled, %l0, %l1, %l2 = transform.structured.tile_using_for %mm tile_sizes [64, 64, 64]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+    %gen = transform.structured.generalize %tiled
+      : (!transform.any_op) -> !transform.any_op
+    %inter = transform.structured.interchange %gen iterator_interchange = [0, 2, 1]
+      : (!transform.any_op) -> !transform.any_op
+    transform.yield
   }
 }
 ```
 
-执行 `make -C labs/02-mini-pypto run` 实测结果：
+## 3. 真实终端输出（`make -C labs/02-mini-pypto run`）
 
 ```text
+[pypto-to-linalg] lowered FUSED pypto graph -> linalg.fill + linalg.matmul + fused linalg.generic(bias+relu) (zero scf.for!)
 === mini-pypto 端到端精度与性能对比 (256x256 f32, tile=64x64) ===
-  [Unfused] max_abs_err = 4.196e-05 | avg = 8.997 ms | GM = 1793 KiB | AI = 18.35 FLOPs/B
-  [Fused]   max_abs_err = 4.196e-05 | avg = 0.735 ms | GM = 769 KiB | AI = 42.78 FLOPs/B
+  [Unfused] max_abs_err = 4.196e-05 | avg = 9.929 ms | GM = 1793 KiB | AI = 18.35 FLOPs/B
+  [Fused]   max_abs_err = 4.196e-05 | avg = 1.156 ms | GM = 769 KiB | AI = 42.78 FLOPs/B
   GM 流量降幅 : 57.1% (1793 KiB -> 769 KiB)
-  CPU 实测加速比: 12.24x  (iters=15, clang++-19 -O2)
+  CPU 实测加速比: 8.59x  (iters=15, clang++-19 -O2)
   Result: PASS
 ```
 
 ---
 
-## 4. 客观复盘：为什么实测加速了 `12.24x`？
+## 动手练习
 
-> **切忌把所有功劳笼统算在“融合”一个优化头上！** 这 `12.24×` 加速是三件事叠加的真实成果：
-> 1. **算子融合消除 GM 往返**：省去 2 份 `256×256` 中间堆分配/释放和 `1,024 KiB` 全局内存读写；
-> 2. **Tile 分块（`64×64×64`）**：让工作集稳稳装进 CPU L1d 缓存（`16 KiB`）；
-> 3. **循环重排（`i-k-j` 替代 `i-j-k`）**：内层循环沿 `B` 与 `C` 连续行步长访问，直接激活 `clang++-19 -O2` 的 SIMD 自动向量化！
-
-这也正是 **MLIR Tile DSL（包括华为 PyPTO）** 真正的护城河——**它把这几种优化统一编排在可控、可验证的多层 IR 流水线里！**
-
----
-
-## 5. 进阶升级路线
-
-1. **向量化与多线程**：在 `fused_scf.mlir` 后加 `vector` 方言 SIMD 与 `scf.parallel` + OpenMP。
-2. **尝试更难的算子**：**FlashAttention / 分块在线 `Softmax`**（`online_max` + `online_sum` 跨 Tile 迭代归约）。
-3. **对接真实后端**：将 `pypto` 降级目标从 CPU `memref`/`scf` 切换到 `pto-isa` / AscendNPU IR 或 RISC-V RVV！
-
----
-
-## 6. 动手练习
-
-1. 如果你把 `fused_scf.mlir` 里的 `tile_shape` 改成 `(32, 32)` 或 `(128, 128)`（在 `frontend/mini_pypto.py` 改 `@kernel(tile_shape=...)` 后重新 `make run`），为什么 `avg` 耗时会发生变化？
-2. 为什么实测误差是 `4.196e-05` 而不是 `0.0`？（与第 01 套模型编译器 `2.98e-08` 相比为什么稍大一点？）
+1. 把 `schedule_tile.mlir` 里的 `tile_sizes [64, 64, 64]` 改成 `[32, 32, 32]`，需要重新编译 `mini-pypto-opt` 吗？
 
 <Accordions>
 <Accordion title="点击查看参考答案">
 
-- **练习 1**：`tile_shape` 直接决定了工作集能否命中各级缓存：
-  - `(32, 32)` 时 `alloca` 只有 `4 KiB`，但外层 Tile 循环次数与边界调度开销变多（`8×8×8` 个 Tile）；
-  - `(128, 128)` 时 `alloca` 膨胀到 `64 KiB`，可能超出典型 CPU 核心的 32~48 KiB L1d 容量导致 L1 Cache Miss 增多；
-  - 这就是为什么 PyPTO 和 Triton 都需要针对目标硬件做 **`tile_shape` 调优（Auto-tuning）**！
-- **练习 2**：矩阵乘累加长度是 `K = 256`（第 01 套模型编译器只有 `K = 4` 和 `K = 8`），而且 NumPy 使用了 BLAS（可能使用不同的累加树顺序与 AVX/FMA 融合乘加），256 次浮点乘加的舍入误差累积在 `~1e-5` 量级是完全正常的 float32 行为（相对误差依然在 `1e-6` 附近，远小于 `1e-4` 阈值）。
+- **完全不需要！** 直接改 `schedule_tile.mlir` 并跑 `make compile bench` 即可，真正实现了“方言优化 Pass”与“底层分块调度”的解耦！
 
 </Accordion>
 </Accordions>

@@ -1,9 +1,9 @@
 ---
 title: "完整源码实验室（5 份文件）"
-description: "Transform Dialect 与 AVX2 向量化 全套可运行源码在线浏览与一键复制，均来自 labs/04-mlir-transform-vector/ 实测版本。"
+description: "Transform Dialect 与 AVX2 向量化 全套真实 MLIR C++ Pass / TableGen / Transform 源码在线浏览（来自 labs/04-mlir-transform-vector/）。"
 ---
 
-> 以下全部 **5 份**源码均由 `labs/04-mlir-transform-vector/` 实测目录原文同步生成，可直接在线复制或对照章节阅读。
+> 以下全部 **5 份**源码均由 `labs/04-mlir-transform-vector/` 实测目录原文同步生成（已升级为**真编译器自动降级**架构，零手写低层 `scf.for` 捷径）。
 > GitHub 目录：[Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/04-mlir-transform-vector](https://github.com/Learn-Compiler/Learn-Compiler.github.io/tree/main/labs/04-mlir-transform-vector)
 
 ## 文件索引
@@ -12,8 +12,8 @@ description: "Transform Dialect 与 AVX2 向量化 全套可运行源码在线�
 | --- | --- | --- |
 | [`01_scalar_matmul.mlir`](#01-scalar-matmul-mlir) | `llvm` | 8 |
 | [`02_transform_matmul.mlir`](#02-transform-matmul-mlir) | `llvm` | 26 |
-| [`03_vector_avx2_matmul.mlir`](#03-vector-avx2-matmul-mlir) | `llvm` | 42 |
-| [`Makefile`](#makefile) | `makefile` | 48 |
+| [`03_transform_vector_matmul.mlir`](#03-transform-vector-matmul-mlir) | `llvm` | 42 |
+| [`Makefile`](#makefile) | `makefile` | 52 |
 | [`bench_and_verify.py`](#bench-and-verify-py) | `python` | 79 |
 
 ---
@@ -79,51 +79,51 @@ module attributes {transform.with_named_sequence} {
 
 ---
 
-## `03_vector_avx2_matmul.mlir` [#03-vector-avx2-matmul-mlir]
+## `03_transform_vector_matmul.mlir` [#03-transform-vector-matmul-mlir]
 
-GitHub 原文件：[`labs/04-mlir-transform-vector/03_vector_avx2_matmul.mlir`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/03_vector_avx2_matmul.mlir)
+GitHub 原文件：[`labs/04-mlir-transform-vector/03_transform_vector_matmul.mlir`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/03_transform_vector_matmul.mlir)
 
 ```llvm
-// Explicit MLIR vector dialect matmul kernel targeting 256-bit AVX2+FMA (vector<8xf32>)
-module {
+module attributes {transform.with_named_sequence} {
   func.func @matmul_vector(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c8 = arith.constant 8 : index
-    %c32 = arith.constant 32 : index
-    %c256 = arith.constant 256 : index
-    %zero_vec = arith.constant dense<0.0> : vector<8xf32>
-
-    // 先清零输出矩阵（按 8 个 float 向量化清零）
-    scf.for %i = %c0 to %c256 step %c1 {
-      scf.for %j = %c0 to %c256 step %c8 {
-        vector.store %zero_vec, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
-      }
-    }
-
-    // 32x32x32 分块 + i-k-j 顺序 + 显式 vector<8xf32> FMA (映射到 AVX2 vfmadd231ps!)
-    scf.for %i0 = %c0 to %c256 step %c32 {
-      scf.for %k0 = %c0 to %c256 step %c32 {
-        scf.for %j0 = %c0 to %c256 step %c32 {
-          %i_end = arith.addi %i0, %c32 : index
-          %k_end = arith.addi %k0, %c32 : index
-          %j_end = arith.addi %j0, %c32 : index
-          scf.for %i = %i0 to %i_end step %c1 {
-            scf.for %k = %k0 to %k_end step %c1 {
-              %a_scalar = memref.load %A[%i, %k] : memref<256x256xf32>
-              %a_vec = vector.broadcast %a_scalar : f32 to vector<8xf32>
-              scf.for %j = %j0 to %j_end step %c8 {
-                %b_vec = vector.load %B[%k, %j] : memref<256x256xf32>, vector<8xf32>
-                %c_vec = vector.load %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
-                %acc = vector.fma %a_vec, %b_vec, %c_vec : vector<8xf32>
-                vector.store %acc, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
-              }
-            }
-          }
-        }
-      }
-    }
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%C : memref<256x256xf32>)
+    linalg.matmul ins(%A, %B : memref<256x256xf32>, memref<256x256xf32>) outs(%C : memref<256x256xf32>)
     return
+  }
+
+  // 全自动 Transform Dialect 向量化：同一份 linalg.matmul，零手写 vector.fma！
+  transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
+    %fill = transform.structured.match ops{["linalg.fill"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+    %f_tiled, %fl0, %fl1 = transform.structured.tile_using_for %fill tile_sizes [1, 8]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
+
+    %mm = transform.structured.match ops{["linalg.matmul"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+
+    // 1) L1 缓存分块: [32, 32, 32]
+    %t1, %l0, %l1, %l2 = transform.structured.tile_using_for %mm tile_sizes [32, 32, 32]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+
+    // 2) AVX2 微核分块: [4, 8, 1]（对齐 4x vector<8xf32> 寄存器累加器！）
+    %t2, %vl0, %vl1, %vl2 = transform.structured.tile_using_for %t1 tile_sizes [4, 8, 1]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+
+    // 3) 自动向量化为 vector.transfer_read + vector.contract + vector.transfer_write
+    %func = transform.structured.match ops{["func.func"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+    %func_v = transform.structured.vectorize_children_and_apply_patterns %func {vectorize_padding}
+      : (!transform.any_op) -> !transform.any_op
+
+    // 4) 自动降级 vector.contract -> outerproduct -> vector.fma -> 1D transfer!
+    transform.apply_patterns to %func_v {
+      transform.apply_patterns.vector.lower_contraction lowering_strategy = "outerproduct"
+      transform.apply_patterns.vector.lower_outerproduct
+      transform.apply_patterns.vector.lower_transfer max_transfer_rank = 1
+    } : !transform.any_op
+
+    transform.yield
   }
 }
 ```
@@ -135,11 +135,14 @@ module {
 GitHub 原文件：[`labs/04-mlir-transform-vector/Makefile`](https://github.com/Learn-Compiler/Learn-Compiler.github.io/blob/main/labs/04-mlir-transform-vector/Makefile)
 
 ```makefile
-# Learn-Compiler Lab 04: Transform Dialect & Vector AVX2 SIMD in MLIR 19
+# Learn-Compiler Lab 04: Transform Dialect (Tiling + Automatic Vectorization) in MLIR 19
 ART := artifacts
 PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
 
 TO_LLVM := \
+  --convert-vector-to-scf \
+  --lower-vector-multi-reduction \
+  --convert-vector-to-llvm \
   --convert-scf-to-cf \
   --expand-strided-metadata \
   --lower-affine \
@@ -170,9 +173,10 @@ transform:
 
 vector:
 	mkdir -p $(ART)
-	mlir-opt-19 03_vector_avx2_matmul.mlir \
-	  --convert-vector-to-llvm \
-	  $(TO_LLVM) > $(ART)/vector_llvm.mlir
+	mlir-opt-19 03_transform_vector_matmul.mlir \
+	  --transform-interpreter \
+	  --test-transform-dialect-erase-schedule > $(ART)/03_auto_vectorized.mlir
+	mlir-opt-19 $(ART)/03_auto_vectorized.mlir $(TO_LLVM) > $(ART)/vector_llvm.mlir
 	mlir-translate-19 --mlir-to-llvmir $(ART)/vector_llvm.mlir -o $(ART)/vector.ll
 	clang++-19 -O2 -mavx2 -mfma -shared -fPIC $(ART)/vector.ll -o $(ART)/lib_vector_avx2.so
 
@@ -249,7 +253,7 @@ def main() -> None:
     cases = [
         ("Scalar (linalg->loops)", art / "lib_scalar.so", "_mlir_ciface_matmul_scalar"),
         ("Transform Tiled (32x32x32 i-k-j)", art / "lib_transform_tiled.so", "_mlir_ciface_matmul_tiled"),
-        ("Explicit Vector<8xf32> (AVX2+FMA)", art / "lib_vector_avx2.so", "_mlir_ciface_matmul_vector"),
+        ("Transform Auto-Vectorize (AVX2+FMA)", art / "lib_vector_avx2.so", "_mlir_ciface_matmul_vector"),
     ]
 
     print("=== 三档 MatMul 编译优化实测对比 (256x256 f32, iters=20) ===")

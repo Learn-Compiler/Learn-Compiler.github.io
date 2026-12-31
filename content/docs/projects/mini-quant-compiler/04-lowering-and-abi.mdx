@@ -1,16 +1,281 @@
 ---
-title: "04 降级编译与多类型 MemRef ABI"
-description: "完整展示 Makefile、verify_quant.py（127 行）及 int8_llvm.mlir 中的 sext/trunc 指令。"
+title: "04 C++ Pass 核心源码与官方自动降级"
+description: "完整阅读 InsertQuantQDQPass.cpp、LowerQuantToInt8LinalgPass.cpp 与全自动 Makefile。"
 ---
 
-## 1. 完整构建脚本（`labs/05-mini-quant-compiler/Makefile`）
+## 1. 自动插 QDQ Pass 源码（`InsertQuantQDQPass.cpp`）
+
+```cpp
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Quant/QuantOps.h"
+#include "mlir/Dialect/Quant/QuantTypes.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+
+namespace {
+
+static RankedTensorType makeUniformQuantTensorType(RankedTensorType origTy,
+                                                   double scale) {
+  auto i8 = IntegerType::get(origTy.getContext(), 8);
+  auto qElem = quant::UniformQuantizedType::get(
+      quant::QuantizationFlags::Signed, i8, origTy.getElementType(), scale,
+      /*zeroPoint=*/0, /*storageTypeMin=*/-127, /*storageTypeMax=*/127);
+  return RankedTensorType::get(origTy.getShape(), qElem);
+}
+
+/// 真正的编译器 Pass 1：向纯粹的 FP32 Linalg IR 自动插入官方 MLIR `quant` 方言 QDQ 节点！
+/// 将每个 linalg.matmul 的操作数包裹为：
+///   %q = quant.qcast %x : tensor<...xf32> to tensor<...x!quant.uniform<i8:f32, scale>>
+///   %d = quant.dcast %q : tensor<...x!quant.uniform<i8:f32, scale>> to tensor<...xf32>
+struct InsertQuantQDQPass
+    : public PassWrapper<InsertQuantQDQPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(InsertQuantQDQPass)
+
+  InsertQuantQDQPass() = default;
+  InsertQuantQDQPass(const InsertQuantQDQPass &other) : PassWrapper(other) {}
+
+  Option<double> sX{*this, "s-x", llvm::cl::desc("Input X scale"),
+                    llvm::cl::init(0.031590)};
+  Option<double> sW1{*this, "s-w1", llvm::cl::desc("Weight W1 scale"),
+                     llvm::cl::init(0.000696)};
+  Option<double> sAct1{*this, "s-act1", llvm::cl::desc("Layer1 activation scale"),
+                       llvm::cl::init(0.017952)};
+  Option<double> sW2{*this, "s-w2", llvm::cl::desc("Weight W2 scale"),
+                     llvm::cl::init(0.000492)};
+
+  StringRef getArgument() const final { return "insert-quant-qdq"; }
+  StringRef getDescription() const final {
+    return "Automatically insert MLIR quant dialect QDQ (qcast/dcast) around FP32 linalg.matmul";
+  }
+
+  void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<quant::QuantizationDialect>();
+  }
+
+  void runOnOperation() override {
+    func::FuncOp func = getOperation();
+    OpBuilder b(func.getContext());
+
+    SmallVector<linalg::MatmulOp> matmuls;
+    func.walk([&](linalg::MatmulOp mm) { matmuls.push_back(mm); });
+
+    int qdqCount = 0;
+    for (size_t idx = 0; idx < matmuls.size(); ++idx) {
+      linalg::MatmulOp mm = matmuls[idx];
+      double lhsScale = (idx == 0) ? sX.getValue() : sAct1.getValue();
+      double rhsScale = (idx == 0) ? sW1.getValue() : sW2.getValue();
+
+      b.setInsertionPoint(mm);
+      auto insertQDQ = [&](Value v, double scale) -> Value {
+        auto ty = cast<RankedTensorType>(v.getType());
+        auto qTy = makeUniformQuantTensorType(ty, scale);
+        Value q = b.create<quant::QuantizeCastOp>(mm.getLoc(), qTy, v);
+        Value d = b.create<quant::DequantizeCastOp>(mm.getLoc(), ty, q);
+        qdqCount++;
+        return d;
+      };
+
+      Value lhsDQ = insertQDQ(mm.getInputs()[0], lhsScale);
+      Value rhsDQ = insertQDQ(mm.getInputs()[1], rhsScale);
+      mm.setOperand(0, lhsDQ);
+      mm.setOperand(1, rhsDQ);
+    }
+
+    func->setAttr("mini_quant.qdq_pairs", b.getI64IntegerAttr(qdqCount));
+    llvm::errs() << "[insert-quant-qdq] @" << func.getName()
+                 << ": inserted " << qdqCount
+                 << " quant.qcast/dcast pair(s) around " << matmuls.size()
+                 << " linalg.matmul op(s)\n";
+  }
+};
+
+} // namespace
+
+namespace mini_quant {
+void registerInsertQuantQDQPass() { PassRegistration<InsertQuantQDQPass>(); }
+} // namespace mini_quant
+```
+
+## 2. QDQ → INT8 Linalg 降级 Pass 源码（`LowerQuantToInt8LinalgPass.cpp`）
+
+```cpp
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/Dialect/Quant/QuantOps.h"
+#include "mlir/Dialect/Quant/QuantTypes.h"
+#include "mlir/Dialect/Tensor/IR/Tensor.h"
+#include "mlir/IR/Builders.h"
+#include "mlir/Pass/Pass.h"
+#include "llvm/Support/raw_ostream.h"
+
+using namespace mlir;
+
+namespace {
+
+/// 辅助：用纯粹的 linalg.generic 生成 FP32 -> INT8 对称量化（零手写 scf.for！）
+static Value emitQuantizeLinalg(OpBuilder &b, Location loc, Value fpTensor,
+                                double scale) {
+  auto fpTy = cast<RankedTensorType>(fpTensor.getType());
+  auto i8Ty = b.getI8Type();
+  auto qTy = RankedTensorType::get(fpTy.getShape(), i8Ty);
+  Value empty = b.create<tensor::EmptyOp>(loc, fpTy.getShape(), i8Ty);
+  auto idMap = b.getMultiDimIdentityMap(fpTy.getRank());
+  SmallVector<AffineMap> maps{idMap, idMap};
+  SmallVector<utils::IteratorType> iters(fpTy.getRank(),
+                                         utils::IteratorType::parallel);
+
+  Value invScale = b.create<arith::ConstantOp>(
+      loc, b.getF32FloatAttr(static_cast<float>(1.0 / scale)));
+  Value cMin = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(-127.0f));
+  Value cMax = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(127.0f));
+
+  auto gen = b.create<linalg::GenericOp>(
+      loc, TypeRange{qTy}, ValueRange{fpTensor}, ValueRange{empty}, maps, iters,
+      [&](OpBuilder &nb, Location nloc, ValueRange args) {
+        Value scaled = nb.create<arith::MulFOp>(nloc, args[0], invScale);
+        Value rounded = nb.create<arith::MaximumFOp>(
+            nloc, nb.create<arith::MinimumFOp>(nloc, scaled, cMax), cMin);
+        Value i32v = nb.create<arith::FPToSIOp>(nloc, nb.getI32Type(), rounded);
+        Value i8v = nb.create<arith::TruncIOp>(nloc, i8Ty, i32v);
+        nb.create<linalg::YieldOp>(nloc, i8v);
+      });
+  return gen.getResult(0);
+}
+
+/// 真正的编译器 Pass 2：自动匹配 QDQ 模式并降级为 INT8 Linalg GEMM！
+/// 输入：dcast(qcast(A)) x dcast(qcast(B)) 喂给 FP32 linalg.matmul
+/// 输出：linalg.generic(i8 -> extsi i32 -> muli -> addi) + linalg.generic(sitofp * m_scale)
+/// 全程零手写 scf.for，后续全部交给官方 --one-shot-bufferize --convert-linalg-to-loops！
+struct LowerQuantToInt8LinalgPass
+    : public PassWrapper<LowerQuantToInt8LinalgPass, OperationPass<func::FuncOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerQuantToInt8LinalgPass)
+
+  StringRef getArgument() const final { return "lower-quant-to-int8-linalg"; }
+  StringRef getDescription() const final {
+    return "Rewrite QDQ-wrapped linalg.matmul into INT8->INT32 linalg.generic GEMM + rescale";
+  }
+
+  void runOnOperation() override {
+    func::FuncOp func = getOperation();
+    OpBuilder b(func.getContext());
+
+    SmallVector<linalg::MatmulOp> matmuls;
+    func.walk([&](linalg::MatmulOp mm) { matmuls.push_back(mm); });
+
+    int loweredCount = 0;
+    for (linalg::MatmulOp mm : matmuls) {
+      auto lhsDQ = mm.getInputs()[0].getDefiningOp<quant::DequantizeCastOp>();
+      auto rhsDQ = mm.getInputs()[1].getDefiningOp<quant::DequantizeCastOp>();
+      if (!lhsDQ || !rhsDQ)
+        continue;
+      auto lhsQ = lhsDQ.getArg().getDefiningOp<quant::QuantizeCastOp>();
+      auto rhsQ = rhsDQ.getArg().getDefiningOp<quant::QuantizeCastOp>();
+      if (!lhsQ || !rhsQ)
+        continue;
+
+      auto lhsQTy = cast<RankedTensorType>(lhsQ.getResult().getType());
+      auto rhsQTy = cast<RankedTensorType>(rhsQ.getResult().getType());
+      auto lhsElem = cast<quant::UniformQuantizedType>(lhsQTy.getElementType());
+      auto rhsElem = cast<quant::UniformQuantizedType>(rhsQTy.getElementType());
+
+      Location loc = mm.getLoc();
+      b.setInsertionPoint(mm);
+
+      // 1) 发射高层 linalg.generic 量化 (FP32 -> i8)
+      Value lhsI8 = emitQuantizeLinalg(b, loc, lhsQ.getArg(), lhsElem.getScale());
+      Value rhsI8 = emitQuantizeLinalg(b, loc, rhsQ.getArg(), rhsElem.getScale());
+
+      // 2) 创建 i32 累加缓冲并清零
+      auto outFpTy = cast<RankedTensorType>(mm.getResult(0).getType());
+      auto i32Ty = b.getI32Type();
+      auto outI32Ty = RankedTensorType::get(outFpTy.getShape(), i32Ty);
+      Value emptyI32 = b.create<tensor::EmptyOp>(loc, outFpTy.getShape(), i32Ty);
+      Value izero = b.create<arith::ConstantOp>(loc, b.getI32IntegerAttr(0));
+      Value zeroI32 = b.create<linalg::FillOp>(loc, ValueRange{izero}, ValueRange{emptyI32}).getResult(0);
+
+      // 3) i8 x i8 -> i32 累加 linalg.generic (d0=M, d1=N, d2=K)
+      auto d0 = b.getAffineDimExpr(0);
+      auto d1 = b.getAffineDimExpr(1);
+      auto d2 = b.getAffineDimExpr(2);
+      auto lhsMap = AffineMap::get(3, 0, {d0, d2}, b.getContext());
+      auto rhsMap = AffineMap::get(3, 0, {d2, d1}, b.getContext());
+      auto outMap = AffineMap::get(3, 0, {d0, d1}, b.getContext());
+      SmallVector<utils::IteratorType> mmIters{
+          utils::IteratorType::parallel,
+          utils::IteratorType::parallel,
+          utils::IteratorType::reduction};
+
+      auto i8Gemm = b.create<linalg::GenericOp>(
+          loc, TypeRange{outI32Ty}, ValueRange{lhsI8, rhsI8}, ValueRange{zeroI32},
+          SmallVector<AffineMap>{lhsMap, rhsMap, outMap}, mmIters,
+          [&](OpBuilder &nb, Location nloc, ValueRange args) {
+            Value x32 = nb.create<arith::ExtSIOp>(nloc, i32Ty, args[0]);
+            Value w32 = nb.create<arith::ExtSIOp>(nloc, i32Ty, args[1]);
+            Value prod = nb.create<arith::MulIOp>(nloc, x32, w32);
+            Value sum = nb.create<arith::AddIOp>(nloc, args[2], prod);
+            nb.create<linalg::YieldOp>(nloc, sum);
+          });
+
+      // 4) 自动反量化 rescale: i32 -> f32 * (s_lhs * s_rhs)
+      float combinedScale = static_cast<float>(lhsElem.getScale() * rhsElem.getScale());
+      Value mScale = b.create<arith::ConstantOp>(loc, b.getF32FloatAttr(combinedScale));
+      Value emptyFp = b.create<tensor::EmptyOp>(loc, outFpTy.getShape(), b.getF32Type());
+      auto id2 = b.getMultiDimIdentityMap(2);
+      auto deq = b.create<linalg::GenericOp>(
+          loc, TypeRange{outFpTy}, ValueRange{i8Gemm.getResult(0)}, ValueRange{emptyFp},
+          SmallVector<AffineMap>{id2, id2},
+          SmallVector<utils::IteratorType>{utils::IteratorType::parallel, utils::IteratorType::parallel},
+          [&](OpBuilder &nb, Location nloc, ValueRange args) {
+            Value f = nb.create<arith::SIToFPOp>(nloc, nb.getF32Type(), args[0]);
+            Value r = nb.create<arith::MulFOp>(nloc, f, mScale);
+            nb.create<linalg::YieldOp>(nloc, r);
+          });
+
+      // 5) RAUW 替换原 FP32 linalg.matmul 并清理 dead quant ops
+      mm.getResult(0).replaceAllUsesWith(deq.getResult(0));
+      mm.erase();
+      if (lhsDQ.use_empty()) lhsDQ.erase();
+      if (rhsDQ.use_empty()) rhsDQ.erase();
+      if (lhsQ.use_empty()) lhsQ.erase();
+      if (rhsQ.use_empty()) rhsQ.erase();
+      loweredCount++;
+    }
+
+    llvm::errs() << "[lower-quant-to-int8-linalg] @" << func.getName()
+                 << ": automatically lowered " << loweredCount
+                 << " QDQ linalg.matmul(s) to i8->i32 linalg.generic + rescale\n";
+  }
+};
+
+} // namespace
+
+namespace mini_quant {
+void registerLowerQuantToInt8LinalgPass() {
+  PassRegistration<LowerQuantToInt8LinalgPass>();
+}
+} // namespace mini_quant
+```
+
+## 3. 全自动构建与降级流水线（`Makefile`）
 
 ```makefile
-# Learn-Compiler Lab 05: mini-quant-compiler (PTQ Symmetric INT8 MLP in MLIR 19)
+# Learn-Compiler Lab 05: Real MLIR Quant Dialect PTQ Compiler (auto QDQ + auto lowering)
+OPT := build/mini-quant-opt
 ART := artifacts
 PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
 
-TO_LLVM := \
+AUTO_LOWER := \
+  --empty-tensor-to-alloc-tensor \
+  --one-shot-bufferize="bufferize-function-boundaries allow-unknown-ops function-boundary-type-conversion=identity-layout-map" \
+  --convert-bufferization-to-memref \
+  --convert-linalg-to-loops \
   --convert-scf-to-cf \
   --expand-strided-metadata \
   --lower-affine \
@@ -20,201 +285,58 @@ TO_LLVM := \
   --convert-cf-to-llvm \
   --reconcile-unrealized-casts
 
-.PHONY: all calibrate emit compile verify run clean
+.PHONY: all build-opt calibrate quantize compile verify run clean
 
 all: run
+
+build-opt:
+	cmake -S . -B build -G Ninja \
+	  -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir \
+	  -DCMAKE_BUILD_TYPE=Release
+	cmake --build build -j$$(nproc)
 
 calibrate:
 	$(PY) models/export_and_calibrate.py
 
-emit:
-	python3 -B compiler/emit_mlir.py
+quantize:
+	# 1) C++ Pass 自动在纯 FP32 Linalg IR 上插入官方 quant.qcast / quant.dcast QDQ 节点！
+	$(OPT) 01_fp32_linalg.mlir \
+	  --pass-pipeline="builtin.module(func.func(insert-quant-qdq{s-x=$$($(PY) -c 'import json;print(json.load(open("$(ART)/scales.json"))["s_x"])') s-w1=$$($(PY) -c 'import json;print(json.load(open("$(ART)/scales.json"))["s_w1"])') s-act1=$$($(PY) -c 'import json;print(json.load(open("$(ART)/scales.json"))["s_act1"])') s-w2=$$($(PY) -c 'import json;print(json.load(open("$(ART)/scales.json"))["s_w2"])')}))" \
+	  > $(ART)/02_qdq_quant.mlir
+	# 2) C++ Pass 自动匹配 QDQ 并降级为 i8 x i8 -> i32 linalg.generic GEMM + rescale！
+	$(OPT) $(ART)/02_qdq_quant.mlir --lower-quant-to-int8-linalg > $(ART)/03_int8_linalg.mlir
 
 compile:
-	mlir-opt-19 $(ART)/01_fp32_mlp.mlir $(TO_LLVM) > $(ART)/fp32_llvm.mlir
+	# 同一份 01_fp32_linalg.mlir 自动降级 -> lib_fp32.so
+	mlir-opt-19 01_fp32_linalg.mlir $(AUTO_LOWER) > $(ART)/fp32_llvm.mlir
 	mlir-translate-19 --mlir-to-llvmir $(ART)/fp32_llvm.mlir -o $(ART)/fp32.ll
 	clang++-19 -O2 -shared -fPIC $(ART)/fp32.ll -o $(ART)/lib_fp32.so
-
-	mlir-opt-19 $(ART)/02_int8_mlp.mlir $(TO_LLVM) > $(ART)/int8_llvm.mlir
+	# 自动 QDQ 降级后的 03_int8_linalg.mlir 自动降级 -> lib_int8.so
+	mlir-opt-19 $(ART)/03_int8_linalg.mlir $(AUTO_LOWER) > $(ART)/int8_llvm.mlir
 	mlir-translate-19 --mlir-to-llvmir $(ART)/int8_llvm.mlir -o $(ART)/int8.ll
 	clang++-19 -O2 -shared -fPIC $(ART)/int8.ll -o $(ART)/lib_int8.so
 
 verify:
 	$(PY) runtime/verify_quant.py
 
-run: calibrate emit compile verify
+run: build-opt calibrate quantize compile verify
 
 clean:
-	rm -rf $(ART)
-```
-
-## 2. `int8_llvm.mlir` 中的核心类型转换指令
-
-```llvm
-    %79 = llvm.mul %70, %78 : i64
-    %85 = llvm.mul %74, %84 : i64
-    %89 = llvm.sext %82 : i8 to i32
-    %90 = llvm.sext %88 : i8 to i32
-    %91 = llvm.mul %89, %90 : i32
-    %94 = llvm.sitofp %75 : i32 to f32
-    %103 = llvm.fptosi %102 : f32 to i32
-    %104 = llvm.trunc %103 : i32 to i8
-    %107 = llvm.mul %70, %106 : i64
-    %121 = llvm.mul %112, %120 : i64
-    %127 = llvm.mul %116, %126 : i64
-    %131 = llvm.sext %124 : i8 to i32
-    %132 = llvm.sext %130 : i8 to i32
-    %133 = llvm.mul %131, %132 : i32
-    %136 = llvm.sitofp %117 : i32 to f32
-    %144 = llvm.mul %112, %143 : i64
-```
-
-## 3. 完整 Python 多类型 ABI 对拍脚本（`runtime/verify_quant.py`，127 行）
-
-注意：**`sizes` 和 `strides` 永远以“元素个数”为单位**，无论底层元素是 `i8`（1 B）还是 `f32`（4 B）：
-
-```python
-"""对比 lib_fp32.so 与 lib_int8.so 的权重体积、余弦相似度、最大误差与真实 CPU 延迟。"""
-from __future__ import annotations
-import ctypes
-import time
-from pathlib import Path
-import numpy as np
-
-
-def make_memref_2d(ctype):
-    class MR2D(ctypes.Structure):
-        _fields_ = [
-            ("allocated", ctypes.POINTER(ctype)),
-            ("aligned", ctypes.POINTER(ctype)),
-            ("offset", ctypes.c_int64),
-            ("sizes", ctypes.c_int64 * 2),
-            ("strides", ctypes.c_int64 * 2),
-        ]
-    return MR2D
-
-
-def make_memref_1d(ctype):
-    class MR1D(ctypes.Structure):
-        _fields_ = [
-            ("allocated", ctypes.POINTER(ctype)),
-            ("aligned", ctypes.POINTER(ctype)),
-            ("offset", ctypes.c_int64),
-            ("sizes", ctypes.c_int64 * 1),
-            ("strides", ctypes.c_int64 * 1),
-        ]
-    return MR1D
-
-
-MR2DF32 = make_memref_2d(ctypes.c_float)
-MR2DI8 = make_memref_2d(ctypes.c_int8)
-MR1DF32 = make_memref_1d(ctypes.c_float)
-
-
-def to_2d(arr: np.ndarray, cls, ctype):
-    ptr = arr.ctypes.data_as(ctypes.POINTER(ctype))
-    return cls(ptr, ptr, 0, (ctypes.c_int64 * 2)(*arr.shape), (ctypes.c_int64 * 2)(arr.shape[1], 1))
-
-
-def to_1d(arr: np.ndarray):
-    ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    return MR1DF32(ptr, ptr, 0, (ctypes.c_int64 * 1)(arr.shape[0]), (ctypes.c_int64 * 1)(1))
-
-
-def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
-    af, bf = a.ravel().astype(np.float64), b.ravel().astype(np.float64)
-    return float(np.dot(af, bf) / (np.linalg.norm(af) * np.linalg.norm(bf) + 1e-12))
-
-
-def bench(fn, args, warmup=5, iters=30) -> float:
-    refs = [ctypes.byref(a) for a in args]
-    for _ in range(warmup):
-        fn(*refs)
-    t0 = time.perf_counter()
-    for _ in range(iters):
-        fn(*refs)
-    t1 = time.perf_counter()
-    return (t1 - t0) * 1000.0 / iters
-
-
-def main() -> None:
-    art = Path(__file__).resolve().parent.parent / "artifacts"
-    x = np.load(art / "x_test.npy")
-    xq = np.load(art / "x_q.npy")
-    w1 = np.load(art / "w1_fp32.npy")
-    w2 = np.load(art / "w2_fp32.npy")
-    w1q = np.load(art / "w1_q.npy")
-    w2q = np.load(art / "w2_q.npy")
-    b1 = np.load(art / "b1.npy")
-    b2 = np.load(art / "b2.npy")
-    golden = np.load(art / "golden_fp32.npy")
-
-    y_fp = np.zeros_like(golden)
-    y_i8 = np.zeros_like(golden)
-
-    lib_fp = ctypes.CDLL(str(art / "lib_fp32.so"))
-    fn_fp = lib_fp._mlir_ciface_mlp_fp32
-    fn_fp.argtypes = [
-        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32),
-        ctypes.POINTER(MR2DF32), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
-    ]
-    fn_fp.restype = None
-
-    lib_i8 = ctypes.CDLL(str(art / "lib_int8.so"))
-    fn_i8 = lib_i8._mlir_ciface_mlp_int8
-    fn_i8.argtypes = [
-        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32),
-        ctypes.POINTER(MR2DI8), ctypes.POINTER(MR1DF32), ctypes.POINTER(MR2DF32),
-    ]
-    fn_i8.restype = None
-
-    fp_args = [
-        to_2d(x, MR2DF32, ctypes.c_float), to_2d(w1, MR2DF32, ctypes.c_float), to_1d(b1),
-        to_2d(w2, MR2DF32, ctypes.c_float), to_1d(b2), to_2d(y_fp, MR2DF32, ctypes.c_float),
-    ]
-    i8_args = [
-        to_2d(xq, MR2DI8, ctypes.c_int8), to_2d(w1q, MR2DI8, ctypes.c_int8), to_1d(b1),
-        to_2d(w2q, MR2DI8, ctypes.c_int8), to_1d(b2), to_2d(y_i8, MR2DF32, ctypes.c_float),
-    ]
-
-    t_fp = bench(fn_fp, fp_args)
-    t_i8 = bench(fn_i8, i8_args)
-
-    cos_fp = cosine_sim(y_fp, golden)
-    cos_i8 = cosine_sim(y_i8, golden)
-    err_fp = float(np.max(np.abs(y_fp - golden)))
-    err_i8 = float(np.max(np.abs(y_i8 - golden)))
-
-    fp_w_kib = (w1.nbytes + w2.nbytes) / 1024.0
-    i8_w_kib = (w1q.nbytes + w2q.nbytes) / 1024.0
-
-    print("=== FP32 vs INT8 PTQ 量化编译器实测报告 (128->256->64, B=16) ===")
-    print(f"  [FP32] weights = {fp_w_kib:6.2f} KiB | cosine = {cos_fp:.6f} | max_err = {err_fp:.3e} | avg = {t_fp:.3f} ms")
-    print(f"  [INT8] weights = {i8_w_kib:6.2f} KiB | cosine = {cos_i8:.6f} | max_err = {err_i8:.3e} | avg = {t_i8:.3f} ms")
-    print(f"  权重压缩比 : {fp_w_kib / i8_w_kib:.2f}x")
-    print(f"  CPU 耗时比 : {t_fp / t_i8:.2f}x")
-    if cos_i8 < 0.995 or err_fp >= 1e-4:
-        print("  Result: FAIL")
-        raise SystemExit(1)
-    print("  Result: PASS")
-
-
-if __name__ == "__main__":
-    main()
+	rm -rf build $(ART)
 ```
 
 ---
 
 ## 动手练习
 
-1. 如果误把 `MR2DI8` 的 `strides` 传成了 `{256 * 1, 1}` 和 `{256 * 4, 4}` 两种，哪一种是对的？
-2. 为什么偏置 `b1`、`b2` 通常保留 `float32` 而不压缩成 `int8`？
+1. 如果想把 `LowerQuantToInt8LinalgPass.cpp` 里的对称量化 `[-127, 127]` 改为带 `zero_point` 的非对称量化，需要改哪几处？
 
 <Accordions>
 <Accordion title="点击查看参考答案">
 
-- **练习 1**：`{256, 1}` 才是对的！MLIR MemRef 描述符里的 `strides` 永远以**元素**为单位，LLVM 降级时会自动按元素类型宽度（`i8 = 1 B`、`f32 = 4 B`）计算字节偏移。
-- **练习 2**：偏置只有 `H + OUT = 320` 个参数（`1.25 KiB`，不到权重体积 `192 KiB` 的 **0.7%**），保留 `float32` 几乎不增加任何存储成本，却能显著提升反量化累加后的输出精度！
+- 在 `makeUniformQuantTensorType` 传入 `zeroPoint`（非 0）；
+- 在 `emitQuantizeLinalg` 中加上 `+ zp` 偏移；
+- 在 `i8Gemm` 的 `linalg.generic` 体里先计算 `x32 - zp_lhs` 与 `w32 - zp_rhs` 再做 `muli` / `addi`！
 
 </Accordion>
 </Accordions>

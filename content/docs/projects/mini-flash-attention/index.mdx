@@ -1,35 +1,40 @@
 ---
 title: "mini-flash-attention 实战总览"
-description: "用 MLIR 19 手写 Naive Attention 与分块 FlashAttention，亲眼验证 O(S²) → O(Br·Bc) 内存压缩。"
+description: "真实 TableGen flash.attention 方言 + 两个 C++ 自动降级 Pass：同一条高层算子自动产出 Naive 与 FlashAttention。"
 ---
 
-> **💻 完整源码实验室**：点击 **[在线查看并复制全部 3 份可运行源码](/docs/projects/mini-flash-attention/examples)**（同步自仓库 `labs/03-mini-flash-attention/`）。
+> **💻 完整源码实验室**：点击 **[在线查看并复制全部 9 份可运行源码](/docs/projects/mini-flash-attention/examples)**（同步自仓库 `labs/03-mini-flash-attention/`）。
 
-
-> **前置知识**：建议先过一遍 [mini-pypto：自研 MLIR Tile DSL 实战](/docs/projects/mini-pypto)。  
-> **实测环境**：Ubuntu WSL · **LLVM/MLIR 19.1.7** · `Intel Core Ultra 7 251HX` · PyTorch `F.scaled_dot_product_attention`。  
-> **完整源码**：仓库 `labs/03-mini-flash-attention/`（一键 `make run`）。
+> **架构升级说明**：本系列已重构为**真实 TableGen 自定义方言 `flash.attention` + C++ `mini-flash-opt` 自动降级器**——输入只有 1 条高层 `flash.attention` 算子（零手写 `scf.for`），分别由 `--lower-attention-naive` 与 `--lower-attention-flash` 自动降级为两份原生 `.so`！
 
 <FlashAttentionMemoryDiagram />
 
 ## 一、实测对比一览（`S=256, D=64, Br=32, Bc=32`，f32）
 
-| 指标 | Naive Attention (`lib_naive_attn.so`) | FlashAttention (`lib_flash_attn.so`) | 对比 |
+| 指标 | `--lower-attention-naive` | `--lower-attention-flash` | 对比 |
 | --- | --- | --- | --- |
 | **中间缓冲区大小** | `512.00 KiB`（`scores` + `probs`） | **`12.25 KiB`**（`s_tile` + `o_tile` + `m_i` + `l_i`） | **压缩 `41.8×`** |
 | **注意力分数矩阵** | `256 KiB`（`256×256`） | **`4 KiB`**（`32×32`） | **压缩 `64×`** |
-| **CPU 墙钟耗时** | `2.470 ms` | **`1.927 ms`** | **`1.28×` 加速** |
+| **CPU 墙钟耗时** | `2.427 ms` | **`1.774 ms`** | **`1.37×` 加速** |
 | **vs PyTorch SDPA 最大误差** | `5.960e-07` | **`2.086e-07`** | **`PASS`** |
 
-## 二、课程路线图
+## 二、唯一的高层输入 IR（`01_high_level_attention.mlir`）
 
-| 章节 | 主题 |
-| --- | --- |
-| [01 为什么 Naive Attention 会爆显存？](/docs/projects/mini-flash-attention/01-attention-bottleneck) | `Q @ K^T` 复杂度与长序列下的显存墙 |
-| [02 Online Softmax 数学递推](/docs/projects/mini-flash-attention/02-online-softmax-math) | `m_new` / `alpha` / `l_new` / `O_i` 数值稳定递推 |
-| [03 MLIR 实现对比：Naive vs Flash](/docs/projects/mini-flash-attention/03-mlir-naive-vs-flash) | `memref.alloc` 全局落盘 vs `scf.for` + `memref.alloca` 分块流式 |
-| [04 math.exp 降级与 PyTorch SDPA 对拍](/docs/projects/mini-flash-attention/04-lowering-libm-and-verify) | `--convert-math-to-libm` 与 `-lm` 链接要点 |
-| [05 性能复盘与华为 PyPTO AIC/AIV 映射](/docs/projects/mini-flash-attention/05-benchmark-and-pypto-mapping) | 为什么 FlashAttention 是 Tile DSL 的王牌算子 |
+```llvm
+// 高层 FlashAttention IR —— 仅 1 条 flash.attention 算子，零手写 scf.for！
+// 同一个输入分别交给 --lower-attention-naive 与 --lower-attention-flash 自动降级。
+module {
+  func.func @attention(
+      %Q: memref<256x64xf32>,
+      %K: memref<256x64xf32>,
+      %V: memref<256x64xf32>,
+      %O: memref<256x64xf32>) attributes {llvm.emit_c_interface} {
+    flash.attention %Q, %K, %V, %O {br = 32 : i64, bc = 32 : i64, scale = 0.125 : f32}
+      : memref<256x64xf32>, memref<256x64xf32>, memref<256x64xf32>, memref<256x64xf32>
+    return
+  }
+}
+```
 
 ```bash
 cd labs/03-mini-flash-attention

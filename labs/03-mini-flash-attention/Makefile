@@ -1,4 +1,5 @@
-# Learn-Compiler Lab 03: mini-flash-attention (Online Softmax & Tiled FlashAttention in MLIR 19)
+# Learn-Compiler Lab 03: Real TableGen flash.attention Dialect + C++ Auto Lowering
+OPT := build/mini-flash-opt
 ART := artifacts
 PY  := $(shell [ -x ../01-mini-model-compiler/.venv/bin/python ] && echo ../01-mini-model-compiler/.venv/bin/python -B || echo python3 -B)
 
@@ -13,12 +14,21 @@ LOWER_FLAGS := \
   --convert-cf-to-llvm \
   --reconcile-unrealized-casts
 
-.PHONY: all emit compile bench run clean
+.PHONY: all build-opt lower compile bench run clean
 
 all: run
 
-emit:
-	python3 -B attention_mlir.py --out-dir $(ART)
+build-opt:
+	cmake -S . -B build -G Ninja \
+	  -DMLIR_DIR=/usr/lib/llvm-19/lib/cmake/mlir \
+	  -DCMAKE_BUILD_TYPE=Release
+	cmake --build build -j$$(nproc)
+
+lower:
+	mkdir -p $(ART)
+	# 同一个高层 flash.attention，由两个 C++ Pass 自动降级！
+	$(OPT) 01_high_level_attention.mlir --lower-attention-naive > $(ART)/01_naive_attention.mlir
+	$(OPT) 01_high_level_attention.mlir --lower-attention-flash > $(ART)/02_flash_attention.mlir
 
 compile:
 	mlir-opt-19 $(ART)/01_naive_attention.mlir $(LOWER_FLAGS) > $(ART)/naive_llvm.mlir
@@ -34,7 +44,7 @@ bench:
 	  --naive-so $(ART)/lib_naive_attn.so \
 	  --flash-so $(ART)/lib_flash_attn.so
 
-run: emit compile bench
+run: build-opt lower compile bench
 
 clean:
-	rm -rf $(ART)
+	rm -rf build $(ART)

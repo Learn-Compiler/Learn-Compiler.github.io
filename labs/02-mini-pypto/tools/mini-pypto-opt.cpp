@@ -3,6 +3,7 @@
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/DialectRegistry.h"
@@ -13,13 +14,13 @@ namespace mlir::pypto {
 void registerTileFusionPass();
 void registerCoreSchedulePass();
 void registerDoubleBufferPass();
-void registerConvertPyPTOToStandardPass();
+void registerConvertPyPTOToLinalgPass();
 
 void registerPyPTOPasses() {
   registerTileFusionPass();
   registerCoreSchedulePass();
   registerDoubleBufferPass();
-  registerConvertPyPTOToStandardPass();
+  registerConvertPyPTOToLinalgPass();
 }
 } // namespace mlir::pypto
 
@@ -27,7 +28,7 @@ int main(int argc, char **argv) {
   mlir::DialectRegistry registry;
   registry.insert<mlir::pypto::PyPTODialect, mlir::func::FuncDialect,
                   mlir::arith::ArithDialect, mlir::memref::MemRefDialect,
-                  mlir::scf::SCFDialect>();
+                  mlir::scf::SCFDialect, mlir::linalg::LinalgDialect>();
 
   mlir::pypto::registerPyPTOPasses();
   mlir::registerCanonicalizerPass();

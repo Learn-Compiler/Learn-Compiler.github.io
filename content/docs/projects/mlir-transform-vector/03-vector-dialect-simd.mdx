@@ -1,50 +1,118 @@
 ---
-title: "03 显式 vector 方言核函数"
-description: "完整阅读 42 行 03_vector_avx2_matmul.mlir，对齐 AVX2 256-bit 寄存器写出可控 SIMD 乘加。"
+title: "03 Transform 自动向量化（零手写 vector.fma）"
+description: "用 transform.structured.vectorize_children_and_apply_patterns 自动把 linalg.matmul 变成 AVX2 SIMD。"
 ---
 
 ## 1. 核心概念与直觉
 
 <VectorAvx2LaneDiagram />
 
-`Transform` 已经让我们拿到了 `7.77×`，但 `objdump` 显示 `lib_transform_tiled.so` 的 `vfmadd = 0`。这一课我们用 MLIR 官方 **`vector` 方言**，显式告诉编译器：**“每一拍打包 8 个 `float32` 一起算 FMA！”**
+我们不再手写 `vector.load` 和 `vector.fma`，而是用 **4 步声明式 Transform 剧本**（`03_transform_vector_matmul.mlir`）让 MLIR 自己完成全部向量化！
 
-## 2. 完整可运行源码（`03_vector_avx2_matmul.mlir`，42 行）
+## 2. 完整 Transform 自动向量化剧本
 
 ```llvm
-// Explicit MLIR vector dialect matmul kernel targeting 256-bit AVX2+FMA (vector<8xf32>)
-module {
+module attributes {transform.with_named_sequence} {
   func.func @matmul_vector(%A: memref<256x256xf32>, %B: memref<256x256xf32>, %C: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
-    %c0 = arith.constant 0 : index
-    %c1 = arith.constant 1 : index
-    %c8 = arith.constant 8 : index
-    %c32 = arith.constant 32 : index
-    %c256 = arith.constant 256 : index
-    %zero_vec = arith.constant dense<0.0> : vector<8xf32>
+    %zero = arith.constant 0.0 : f32
+    linalg.fill ins(%zero : f32) outs(%C : memref<256x256xf32>)
+    linalg.matmul ins(%A, %B : memref<256x256xf32>, memref<256x256xf32>) outs(%C : memref<256x256xf32>)
+    return
+  }
 
-    // 先清零输出矩阵（按 8 个 float 向量化清零）
-    scf.for %i = %c0 to %c256 step %c1 {
-      scf.for %j = %c0 to %c256 step %c8 {
-        vector.store %zero_vec, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+  // 全自动 Transform Dialect 向量化：同一份 linalg.matmul，零手写 vector.fma！
+  transform.named_sequence @__transform_main(%root: !transform.any_op {transform.readonly}) {
+    %fill = transform.structured.match ops{["linalg.fill"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+    %f_tiled, %fl0, %fl1 = transform.structured.tile_using_for %fill tile_sizes [1, 8]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op)
+
+    %mm = transform.structured.match ops{["linalg.matmul"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+
+    // 1) L1 缓存分块: [32, 32, 32]
+    %t1, %l0, %l1, %l2 = transform.structured.tile_using_for %mm tile_sizes [32, 32, 32]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+
+    // 2) AVX2 微核分块: [4, 8, 1]（对齐 4x vector<8xf32> 寄存器累加器！）
+    %t2, %vl0, %vl1, %vl2 = transform.structured.tile_using_for %t1 tile_sizes [4, 8, 1]
+      : (!transform.any_op) -> (!transform.any_op, !transform.any_op, !transform.any_op, !transform.any_op)
+
+    // 3) 自动向量化为 vector.transfer_read + vector.contract + vector.transfer_write
+    %func = transform.structured.match ops{["func.func"]} in %root
+      : (!transform.any_op) -> !transform.any_op
+    %func_v = transform.structured.vectorize_children_and_apply_patterns %func {vectorize_padding}
+      : (!transform.any_op) -> !transform.any_op
+
+    // 4) 自动降级 vector.contract -> outerproduct -> vector.fma -> 1D transfer!
+    transform.apply_patterns to %func_v {
+      transform.apply_patterns.vector.lower_contraction lowering_strategy = "outerproduct"
+      transform.apply_patterns.vector.lower_outerproduct
+      transform.apply_patterns.vector.lower_transfer max_transfer_rank = 1
+    } : !transform.any_op
+
+    transform.yield
+  }
+}
+```
+
+## 3. 自动生成的向量 IR（`artifacts/03_auto_vectorized.mlir`）
+
+```llvm
+module attributes {transform.with_named_sequence} {
+  func.func @matmul_vector(%arg0: memref<256x256xf32>, %arg1: memref<256x256xf32>, %arg2: memref<256x256xf32>) attributes {llvm.emit_c_interface} {
+    %cst = arith.constant dense<0.000000e+00> : vector<4x8xf32>
+    %cst_0 = arith.constant 0.000000e+00 : f32
+    %cst_1 = arith.constant dense<0.000000e+00> : vector<1x8xf32>
+    %c4 = arith.constant 4 : index
+    %c32 = arith.constant 32 : index
+    %c8 = arith.constant 8 : index
+    %c0 = arith.constant 0 : index
+    %c256 = arith.constant 256 : index
+    %c1 = arith.constant 1 : index
+    scf.for %arg3 = %c0 to %c256 step %c1 {
+      scf.for %arg4 = %c0 to %c256 step %c8 {
+        %subview = memref.subview %arg2[%arg3, %arg4] [1, 8] [1, 1] : memref<256x256xf32> to memref<1x8xf32, strided<[256, 1], offset: ?>>
+        vector.transfer_write %cst_1, %subview[%c0, %c0] {in_bounds = [true, true]} : vector<1x8xf32>, memref<1x8xf32, strided<[256, 1], offset: ?>>
       }
     }
-
-    // 32x32x32 分块 + i-k-j 顺序 + 显式 vector<8xf32> FMA (映射到 AVX2 vfmadd231ps!)
-    scf.for %i0 = %c0 to %c256 step %c32 {
-      scf.for %k0 = %c0 to %c256 step %c32 {
-        scf.for %j0 = %c0 to %c256 step %c32 {
-          %i_end = arith.addi %i0, %c32 : index
-          %k_end = arith.addi %k0, %c32 : index
-          %j_end = arith.addi %j0, %c32 : index
-          scf.for %i = %i0 to %i_end step %c1 {
-            scf.for %k = %k0 to %k_end step %c1 {
-              %a_scalar = memref.load %A[%i, %k] : memref<256x256xf32>
-              %a_vec = vector.broadcast %a_scalar : f32 to vector<8xf32>
-              scf.for %j = %j0 to %j_end step %c8 {
-                %b_vec = vector.load %B[%k, %j] : memref<256x256xf32>, vector<8xf32>
-                %c_vec = vector.load %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
-                %acc = vector.fma %a_vec, %b_vec, %c_vec : vector<8xf32>
-                vector.store %acc, %C[%i, %j] : memref<256x256xf32>, vector<8xf32>
+    scf.for %arg3 = %c0 to %c256 step %c32 {
+      scf.for %arg4 = %c0 to %c256 step %c32 {
+        scf.for %arg5 = %c0 to %c256 step %c32 {
+          %subview = memref.subview %arg0[%arg3, %arg5] [32, 32] [1, 1] : memref<256x256xf32> to memref<32x32xf32, strided<[256, 1], offset: ?>>
+          %subview_2 = memref.subview %arg1[%arg5, %arg4] [32, 32] [1, 1] : memref<256x256xf32> to memref<32x32xf32, strided<[256, 1], offset: ?>>
+          %subview_3 = memref.subview %arg2[%arg3, %arg4] [32, 32] [1, 1] : memref<256x256xf32> to memref<32x32xf32, strided<[256, 1], offset: ?>>
+          scf.for %arg6 = %c0 to %c32 step %c4 {
+            scf.for %arg7 = %c0 to %c32 step %c8 {
+              scf.for %arg8 = %c0 to %c32 step %c1 {
+                %subview_4 = memref.subview %subview[%arg6, %arg8] [4, 1] [1, 1] : memref<32x32xf32, strided<[256, 1], offset: ?>> to memref<4x1xf32, strided<[256, 1], offset: ?>>
+                %subview_5 = memref.subview %subview_2[%arg8, %arg7] [1, 8] [1, 1] : memref<32x32xf32, strided<[256, 1], offset: ?>> to memref<1x8xf32, strided<[256, 1], offset: ?>>
+                %subview_6 = memref.subview %subview_3[%arg6, %arg7] [4, 8] [1, 1] : memref<32x32xf32, strided<[256, 1], offset: ?>> to memref<4x8xf32, strided<[256, 1], offset: ?>>
+                %0 = vector.transfer_read %subview_4[%c0, %c0], %cst_0 {in_bounds = [true, true]} : memref<4x1xf32, strided<[256, 1], offset: ?>>, vector<4x1xf32>
+                %1 = vector.transfer_read %subview_5[%c0, %c0], %cst_0 {in_bounds = [true, true]} : memref<1x8xf32, strided<[256, 1], offset: ?>>, vector<1x8xf32>
+                %2 = vector.transfer_read %subview_6[%c0, %c0], %cst_0 {in_bounds = [true, true]} : memref<4x8xf32, strided<[256, 1], offset: ?>>, vector<4x8xf32>
+                %3 = vector.extract %1[0] : vector<8xf32> from vector<1x8xf32>
+                %4 = vector.extract %0[0, 0] : f32 from vector<4x1xf32>
+                %5 = vector.broadcast %4 : f32 to vector<8xf32>
+                %6 = vector.extract %2[0] : vector<8xf32> from vector<4x8xf32>
+                %7 = vector.fma %5, %3, %6 : vector<8xf32>
+                %8 = vector.insert %7, %cst [0] : vector<8xf32> into vector<4x8xf32>
+                %9 = vector.extract %0[1, 0] : f32 from vector<4x1xf32>
+                %10 = vector.broadcast %9 : f32 to vector<8xf32>
+                %11 = vector.extract %2[1] : vector<8xf32> from vector<4x8xf32>
+                %12 = vector.fma %10, %3, %11 : vector<8xf32>
+                %13 = vector.insert %12, %8 [1] : vector<8xf32> into vector<4x8xf32>
+                %14 = vector.extract %0[2, 0] : f32 from vector<4x1xf32>
+                %15 = vector.broadcast %14 : f32 to vector<8xf32>
+                %16 = vector.extract %2[2] : vector<8xf32> from vector<4x8xf32>
+                %17 = vector.fma %15, %3, %16 : vector<8xf32>
+                %18 = vector.insert %17, %13 [2] : vector<8xf32> into vector<4x8xf32>
+                %19 = vector.extract %0[3, 0] : f32 from vector<4x1xf32>
+                %20 = vector.broadcast %19 : f32 to vector<8xf32>
+                %21 = vector.extract %2[3] : vector<8xf32> from vector<4x8xf32>
+                %22 = vector.fma %20, %3, %21 : vector<8xf32>
+                %23 = vector.insert %22, %18 [3] : vector<8xf32> into vector<4x8xf32>
+                vector.transfer_write %23, %subview_6[%c0, %c0] {in_bounds = [true, true]} : vector<4x8xf32>, memref<4x8xf32, strided<[256, 1], offset: ?>>
               }
             }
           }
@@ -56,25 +124,16 @@ module {
 }
 ```
 
-## 3. 关键指令逐行讲解
-
-1. **`%zero_vec = arith.constant dense<0.0> : vector<8xf32>`**：一条常量指令初始化 8 个 float（32 字节），清零循环步长 `%c8`；
-2. **`vector.broadcast %a_scalar : f32 to vector<8xf32>`**：把单个 `A[i, k]` 广播填满整条 256-bit `%ymm` 寄存器；
-3. **`vector.load`**：沿 `j` 方向连续读取 8 个相邻 float32（无 gather 开销！）；
-4. **`vector.fma %a_vec, %b_vec, %c_vec`**：融合乘加（只做 1 次舍入，精度更好、吞吐更高），直接映射 AVX2 **`vfmadd231ps`**！
-
 ---
 
 ## 动手练习
 
-1. 如果目标机器是 **AVX-512**（`512-bit` 寄存器），应该把 `vector<8xf32>` 和内层步长 `%c8` 改成什么？
-2. 为什么内层向量化必须沿着 `j` 方向（`step 8`），而不能沿着 `k` 方向连续 `vector.load B[k, j]`？
+1. 为什么要先 `tile_using_for [1, 8]` 把 `linalg.fill` 也切小，再对 `func.func` 调用 `vectorize_children_and_apply_patterns`？
 
 <Accordions>
 <Accordion title="点击查看参考答案">
 
-- **练习 1**：`512 / 32 = 16` 个 float32，因此把类型改为 **`vector<16xf32>`**、内层步长改为 **`%c16`**（编译选项加上 `-mavx512f`）即可！
-- **练习 2**：在行主序（row-major）存储下，`B[k, j], B[k, j+1], ..., B[k, j+7]` 在内存中是**连续 32 字节**，一次 `vector.load` 就能整条拉进 `%ymm`；而 `B[k, j], B[k+1, j], ...` 相隔 `256 × 4 = 1024 B`，属于跨步访存（Gather），带宽效率极差。
+- 如果不切分 `linalg.fill`，`vectorize` 会直接生成一条巨大的 **`vector<256x256xf32>`** 常量与写回指令，把寄存器和 LLVM 后端直接撑爆；切分到 `[1, 8]` 后，`fill` 恰好变成优雅的 8 路向量化清零循环！
 
 </Accordion>
 </Accordions>
